@@ -4,6 +4,6 @@
 *.pdb
 *.ilk
 
-# Made while running: the list's saved position and settings, and logs
-trayhost.ini
+# Made while running: each program's saved settings, and logs
+*.ini
 *.log

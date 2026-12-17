@@ -11,7 +11,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 | Part | Replaces | Programs | Folder | State |
 |---|---|---|---|---|
 | Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [tray](tray) | Works, see below |
-| Tasks | The list of open windows on the taskbar | `taskpop.exe` | | Planned, not started |
+| Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
 
 Each part has its own folder with its own sources and `build.bat`. Commands in
 this file are run from the repository's top folder.
@@ -21,7 +21,7 @@ program per feature keeps each one small, clear, and replaceable without
 touching the others. They may become one program later, once it is known which
 features are worth keeping.
 
-The rest of this file describes the tray part.
+The tray part is described first, the task list [at the end](#tasks-taskpop).
 
 # Tray: traycore + trayhost
 
@@ -292,6 +292,10 @@ SendMessageW(core, TC_SUBSCRIBE, (WPARAM)myWindow, 1);
 // Right-click an icon at the mouse pointer
 AllowSetForegroundWindow(icon.pid);
 SendMessageW(core, TC_CLICK, TrayCoreIconParam(slot, icon.generation, 0), TC_CLICK_RIGHT);
+
+// The program behind an icon: icon.pid, icon.exe (file name), and the full path
+WCHAR path[MAX_PATH];
+if (TrayCoreProgramPath(icon.pid, path, MAX_PATH)) { /* path of the .exe */ }
 ```
 
 - Reading needs no lock: `TrayCoreRead()` takes a copy and repeats if
@@ -303,6 +307,8 @@ SendMessageW(core, TC_CLICK, TrayCoreIconParam(slot, icon.generation, 0), TC_CLI
   `DrawIconEx`, do not destroy them.
 - `AllowSetForegroundWindow` must be called by the program the user is
   working in. Without it the icon's menu opens but does not get the keyboard.
+- The full path is looked up from the process id when asked; it is not stored
+  in the records, so the recorder and its data did not have to change for it.
 
 ## Test
 
@@ -362,3 +368,125 @@ Not checked yet:
 | [trayhost.cpp](tray/trayhost.cpp) | The list |
 | [traytest.cpp](tray/traytest.cpp) | End-to-end test |
 | [build.bat](tray/build.bat) | Builds all three programs |
+
+# Tasks: taskpop
+
+A list of the open windows that pops up on a hotkey. It does what the row of
+window buttons on the taskbar did: shows what is open, and switches to it.
+
+This is a first version, made to try the idea. It is deliberately a separate
+program from `trayhost.exe`.
+
+## How taskpop works
+
+Nothing is recorded and nothing runs in the background besides the program
+waiting for its hotkey. Unlike tray icons, the open windows can be listed at
+any moment, so the list is made new each time it opens.
+
+A window is listed when the taskbar would show a button for it: it is visible,
+it is not hidden by Windows (another virtual desktop, a sleeping store app),
+and it is not a tool window or a window owned by another window, unless it
+asks for a button itself (`WS_EX_APPWINDOW`).
+
+The order is the window order: the window in use first, then the one used
+before it, and so on. Minimized windows come last.
+
+## Why taskpop is done like this
+
+**Most recently used first, not a fixed order.** The taskbar keeps buttons in
+the order the programs were started, which suits the eye and the mouse. A
+keyboard list is used to go *back* to something, so the most likely target
+should be the nearest. The list opens with the second row selected: the hotkey
+followed by Enter returns to the previous window.
+
+**It closes by itself.** As soon as another window gets the keyboard, the list
+is done and goes away. There is no state to clean up and no window to forget
+on the screen.
+
+**No connection to traycore.** The task list needs no recorder, so it does not
+use one. It works whether or not the tray part is running.
+
+## Build and run taskpop
+
+```powershell
+cmd /c ".\taskpop\build.bat"
+```
+
+This makes `taskpop.exe` in the `taskpop` folder. It can be run from there, or
+copied to the folder with the other programs. It is one file; its only setting
+(the hotkey) is kept in `taskpop.ini` next to it.
+
+```powershell
+.\taskpop\taskpop.exe
+```
+
+Nothing appears: it waits for the hotkey. It is not started at logon; start it
+by hand, or add your own shortcut. To end it:
+
+```powershell
+.\taskpop\taskpop.exe --exit
+```
+
+## Using taskpop
+
+| Key | Action |
+|---|---|
+| Win+Shift+Q | Open the list on the active monitor; press again to close |
+| Up / Down, Tab / Shift+Tab | Select a window (wraps around) |
+| Home / End, PgUp / PgDn | First / last, one page |
+| Enter or Space | Switch to the window (restores it if it is minimized) |
+| Delete | Close the window; the list stays open |
+| Esc | Close the list, give the keyboard back |
+
+A click on a row switches to that window. A minimized window has a grey title.
+A blue mark shows the window that had the keyboard when the list opened.
+
+```
+taskpop.exe [--log FILE] [--hotkey COMBO]
+taskpop.exe                 while it is running: open the list
+taskpop.exe --exit          close the running instance
+taskpop.exe --list FILE     write the windows the list would show to FILE
+```
+
+- `--hotkey` sets the hotkey and saves it, for example `Ctrl+Alt+W`, `Win+F12`
+  or `none`. It also works while the program is running. If the hotkey is in
+  use by another program, a message says so at start.
+- `--log FILE` writes every row of the list each time it opens, and what was
+  selected, switched to or closed.
+- `--list FILE` is for finding out why a window is or is not in the list. Each
+  line has the window handle, open or minimized, the process id, the full path
+  of the program, the window class and the title.
+
+## The program behind a window or an icon
+
+Both parts know, for every row, the process id and the full path of the
+program file. Nothing uses this yet; it is there for later features (for
+example showing a program's windows next to its tray icon, or starting it
+again).
+
+- **Tasks:** `taskpop` keeps both with each row and writes them to `--list`
+  and to the log. For a store app it is the app's own process, not the
+  `ApplicationFrameHost.exe` that owns the window frame.
+- **Tray:** each record has the process id and the file name;
+  `TrayCoreProgramPath()` in [traycore.h](tray/traycore.h) gives the full path.
+- **Matching the two:** compare process ids. Where a program registers its tray
+  icon from a helper process, the ids differ and the path is the fallback.
+
+## Taskpop status and limits
+
+Checked on this machine with a script that opens two test windows of its own:
+the list's content, opening centred on the active monitor, switching, the
+previous-window shortcut, Esc, restoring a minimized window, closing a window
+with Delete, and the hotkey. There is no test program in the repository yet.
+
+Not checked, or missing:
+
+- **Store apps.** Their program name is looked up, but their icon may be the
+  generic one. None was open during the checks.
+- **Programs running as administrator.** Windows restricts messages from a
+  normal program to an elevated one, so Delete will probably not close their
+  windows.
+- Only windows on the current virtual desktop are listed.
+- Nothing more than switch and close yet: no typing to filter, no grouping by
+  program, no minimize or move, no starting of programs.
+- The program has no menu; it ends only with `--exit`.

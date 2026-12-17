@@ -38,6 +38,16 @@
 //   menu there, so put the pointer where the menu should appear first. An icon
 //   whose callbackMsg is 0 cannot be clicked (traycore never learned how).
 //
+// THE PROGRAM BEHIND AN ICON
+//   Each record has "pid", the process that owns the icon's window, and "exe",
+//   that program's file name. For the full path:
+//
+//       WCHAR path[MAX_PATH];
+//       if (TrayCoreProgramPath(icon.pid, path, MAX_PATH)) { /* path of the .exe */ }
+//
+//   The process is the one that registered the icon. Some programs do that from
+//   a helper process, which is then not the one that owns their main window.
+//
 // The remaining commands are for a program that displays the icons itself.
 
 #pragma once
@@ -120,6 +130,21 @@ struct TrayCoreData {
 static_assert(sizeof(WPARAM) == 8, "traycore's commands need a 64-bit program");
 inline WPARAM TrayCoreIconParam(UINT slot, UINT generation, UINT extra) {
     return (WPARAM)(((unsigned __int64)extra << 32) | ((unsigned __int64)(generation & 0xFFFF) << 16) | (slot & 0xFFFF));
+}
+
+// The full path of a process's program file, for TrayCoreIcon::pid. Returns its
+// length, or 0 (and an empty string) when the process is gone or cannot be asked.
+// It is looked up when asked and not kept in the records: the process id is all
+// that is needed, and an icon only exists while its process does.
+inline DWORD TrayCoreProgramPath(DWORD pid, WCHAR* path, DWORD capacity) {
+    DWORD length = 0;
+    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        length = capacity;
+        if (!QueryFullProcessImageNameW(process, 0, path, &length)) length = 0;
+        CloseHandle(process);
+    }
+    if (!length && capacity) path[0] = 0;
+    return length;
 }
 
 // Copies the shared records. Returns false when the memory is not traycore's, or

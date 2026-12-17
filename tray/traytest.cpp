@@ -333,6 +333,10 @@ int main(int argc, char** argv) {
                   recA.hicon != 0 && (recA.flags & TRAYCORE_SHOWTIP) && !(recA.flags & TRAYCORE_HIDDEN),
               "traycore: the record has the callback, version, program, tooltip and icon");
         Check(recA.order < recB.order && HandleToUlong(core) == records.coreWindow, "traycore: order and command window");
+        WCHAR ownPath[MAX_PATH] = L"", recordPath[MAX_PATH] = L"";
+        GetModuleFileNameW(nullptr, ownPath, MAX_PATH);
+        Check(TrayCoreProgramPath(recA.pid, recordPath, MAX_PATH) > 0 && _wcsicmp(recordPath, ownPath) == 0,
+              "traycore: the full path of the icon's program can be looked up from the record");
 
         g_events.clear();
         POINT cursor;
