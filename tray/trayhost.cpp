@@ -30,6 +30,15 @@
 //   is kept in trayhost.ini; --popup picks one for a single run. Without a
 //   working hotkey the bar stays visible.
 //
+// Icons that changed
+//   An icon whose picture changed while the bar was closed gets an orange dot
+//   and an orange title, and the bar opens with it selected. If notepop.exe is
+//   running it also shows the icon as a small notice (notepop.h); choosing
+//   the notice opens the bar. Closing the bar clears all marks. The pixels
+//   are compared, because programs send the same picture again and again.
+//   In trayhost.ini, [marks] changed=0 turns this off, and quiet=a.exe,b.exe
+//   names programs whose icons change all the time and are never marked.
+//
 // Usage
 //   trayhost.exe [--log FILE] [--pos RIGHT BOTTOM] [--keys]
 //                [--hotkey COMBO] [--view list|bar] [--popup on|off]

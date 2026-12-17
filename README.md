@@ -17,6 +17,18 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 Each part has its own folder with its own sources and `build.bat`. Commands in
 this file are run from the repository's top folder.
 
+The hotkeys, as they come:
+
+| Hotkey | Program | What it does |
+|---|---|---|
+| Win+Shift+B | `trayhost.exe` | Opens the list of tray icons |
+| Win+Shift+Q | `taskpop.exe` | Opens the list of open windows |
+| Win+Shift+G | `notepop.exe` | Chooses the newest notice |
+
+Each can be changed with the program's `--hotkey` option. On this machine all
+four programs are in `F:\tools\trayhost`; only `traycore.exe` starts at logon,
+the others are started by hand (see [Install](#install)).
+
 The parts are separate programs on purpose. While these are experiments, one
 program per feature keeps each one small, clear, and replaceable without
 touching the others. They may become one program later, once it is known which
@@ -57,7 +69,7 @@ Two programs:
 
 | Program | What it does | When it runs |
 |---|---|---|
-| `traycore.exe` | Records the tray icons. Shows nothing, has no settings. | From logon to logoff |
+| `traycore.exe` | Records the tray icons, and what programs put on their taskbar buttons. Shows nothing, has no settings. | From logon to logoff |
 | `trayhost.exe` | The list. Reads the records, draws them, passes clicks on. | Whenever wanted; can be closed and started again |
 
 ```
@@ -84,6 +96,10 @@ Two programs:
    "click" means sending that message to that window with the mouse event in
    the parameters. The program then opens its own menu. `trayhost.exe` asks
    `traycore.exe` to do this for the icon the user picked.
+4. **Taskbar buttons.** Programs reach the taskbar's buttons the same way, to
+   show a progress bar or a small overlay icon. `traycore.exe` records those
+   too and passes them on to Explorer; `taskpop.exe` shows them. See
+   [button extras](#taskbar-button-extras-what-was-found).
 
 ## Why it is done like this
 
@@ -197,10 +213,30 @@ change `$dir` below for another place. No administrator rights are needed.
 
 After a rebuild, repeat step 1 and start both programs again (steps 3 and 4).
 
+### The other programs
+
+`taskpop.exe` and `notepop.exe` go into the same folder, with `notepop.h` for
+other tools that want to send notices. Neither is started at logon. Close
+running copies first, then copy and start them; notepop first, so that it is
+there when the others have something to say:
+
+```powershell
+$dir = 'F:\tools\trayhost'
+if (Test-Path "$dir\taskpop.exe") { & "$dir\taskpop.exe" --exit }
+if (Test-Path "$dir\notepop.exe") { & "$dir\notepop.exe" --exit }
+Start-Sleep -Seconds 1
+Copy-Item .\taskpop\taskpop.exe, .\notepop\notepop.exe, .\notepop\notepop.h $dir
+& "$dir\notepop.exe"
+& "$dir\taskpop.exe"
+```
+
+Nothing appears: the window list waits for its hotkey (Win+Shift+Q), and
+notepop is hidden while there are no notices.
+
 ### Check
 
 ```powershell
-Get-Process traycore, trayhost | Select-Object Name, Id, Path
+Get-Process traycore, trayhost, taskpop, notepop | Select-Object Name, Id, Path
 ```
 
 ```powershell
@@ -214,6 +250,14 @@ F:\tools\trayhost\trayhost.exe --exit
 ```
 
 ```powershell
+F:\tools\trayhost\taskpop.exe --exit
+```
+
+```powershell
+F:\tools\trayhost\notepop.exe --exit
+```
+
+```powershell
 F:\tools\trayhost\traycore.exe --exit
 ```
 
@@ -222,7 +266,9 @@ Unregister-ScheduledTask -TaskName 'TrayCore' -Confirm:$false
 ```
 
 Then delete the folder. Nothing else is written anywhere: no registry
-entries, and the only settings file is `trayhost.ini` next to the programs.
+entries, and the only settings files are `trayhost.ini`, `taskpop.ini` and
+`notepop.ini` next to the programs (each appears when its program first saves
+a setting).
 
 ## Use
 
@@ -374,7 +420,12 @@ fail; run it again before trusting a failure.
 
 Checked with the automated test, in all four combinations of view (list / bar)
 and mode (hotkey only / always visible), and by restarting each program under
-the other.
+the other. That was before the marks for changed icons and the taskbar button
+records were added. Those two were checked with scripts of their own, which
+are not in the repository: a test icon that changes its picture (mark, notice,
+selection, clearing), and a test window that sets progress and an overlay
+icon. The automated test has one new check (the full path of an icon's
+program) and has not been run since.
 
 Not checked yet:
 
@@ -414,6 +465,13 @@ Not checked yet:
 | [traytest.cpp](tray/traytest.cpp) | End-to-end test |
 | [build.bat](tray/build.bat) | Builds all three programs |
 
+The other parts are one source file each: [taskpop.cpp](taskpop/taskpop.cpp)
+with its [build.bat](taskpop/build.bat), and
+[notepop.cpp](notepop/notepop.cpp) with [notepop.h](notepop/notepop.h) (the
+protocol for senders) and its [build.bat](notepop/build.bat). `trayhost.cpp`
+and `taskpop.cpp` include `notepop.h`, and `taskpop.cpp` includes
+`traycore.h`, straight from the other folders.
+
 # Tasks: taskpop
 
 A list of the open windows that pops up on a hotkey. It does what the row of
@@ -448,8 +506,10 @@ followed by Enter returns to the previous window.
 is done and goes away. There is no state to clean up and no window to forget
 on the screen.
 
-**No connection to traycore.** The task list needs no recorder, so it does not
-use one. It works whether or not the tray part is running.
+**No recorder of its own.** The task list needs none, and it works whether or
+not the tray part is running. It only reads `traycore`'s records for the
+progress and overlay icons of its rows; without `traycore` those are missing
+and everything else is the same.
 
 ## Build and run taskpop
 
@@ -458,8 +518,8 @@ cmd /c ".\taskpop\build.bat"
 ```
 
 This makes `taskpop.exe` in the `taskpop` folder. It can be run from there, or
-copied to the folder with the other programs. It is one file; its only setting
-(the hotkey) is kept in `taskpop.ini` next to it.
+copied to the folder with the other programs (see [Install](#install)). It is
+one file; its only setting (the hotkey) is kept in `taskpop.ini` next to it.
 
 ```powershell
 .\taskpop\taskpop.exe
@@ -541,7 +601,9 @@ the list's content, opening centred on the active monitor, switching, the
 previous-window shortcut, Esc, restoring a minimized window, closing a window
 with Delete, and the hotkey. A second script with a flashing test window
 checked the attention mark, the notice, choosing the notice, and that a title
-change does not clear the mark. There is no test program in the repository yet.
+change does not clear the mark. A third, with a test window that sets progress
+and an overlay icon, checked that the rows and `--list` show them. There is no
+test program in the repository yet.
 
 Not checked, or missing:
 
