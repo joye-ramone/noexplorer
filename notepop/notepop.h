@@ -25,13 +25,25 @@
 //
 // WHEN THE USER CHOOSES A NOTICE (a click on it, or notepop's hotkey)
 //       UINT chosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
-//       // myWindow receives "chosen" with wParam = key
+//       // myWindow receives "chosen" with wParam = key, lParam = NOTEPOP_BUTTON_LEFT
 //
 //   The sender then does what the notice is about (switch to a window, open a
 //   list) and removes the notice when the matter is settled. notepop lets the
 //   sender take the keyboard for this (AllowSetForegroundWindow).
 //   A notice sent with no window (sender = NULL) is removed when it is chosen.
 //   A right-click on a notice removes it without telling anybody.
+//
+// LIVE ITEMS
+//       NotePopShow(myWindow, key, L"Network", L"", icon, NOTEPOP_LIVE);
+//
+//   A live item is not a notice. It is an icon the sender wants on screen all
+//   the time, such as a tray icon that changes often. It is never a card, has
+//   no orange line, sits at the corner end of the strip, and the hotkey passes
+//   it by. Showing the same key again replaces the picture. Both mouse buttons
+//   are passed to the sender: "chosen" arrives with wParam = key and
+//   lParam = NOTEPOP_BUTTON_LEFT or NOTEPOP_BUTTON_RIGHT. Only the sender takes
+//   a live item away. Showing a key again with other flags turns a notice into
+//   a live item or back.
 
 #pragma once
 #include <windows.h>
@@ -42,10 +54,15 @@
 
 // NotePopNotice::flags
 #define NOTEPOP_QUIET 1u // no card: the notice appears as an icon straight away
+#define NOTEPOP_LIVE  2u // not a notice: an icon that stays, see LIVE ITEMS
+
+// lParam of the "chosen" message
+#define NOTEPOP_BUTTON_LEFT  0 // a click, or the hotkey
+#define NOTEPOP_BUTTON_RIGHT 1 // a right-click, live items only
 
 struct NotePopNotice {
     UINT32 size;      // sizeof(NotePopNotice)
-    UINT32 flags;     // NOTEPOP_QUIET
+    UINT32 flags;     // NOTEPOP_QUIET, NOTEPOP_LIVE
     UINT64 key;       // the sender's own number for this notice
     UINT32 sender;    // window told when the notice is chosen (handles fit in 32 bits), 0 = none
     UINT32 icon;      // icon handle to show, copied on receipt, 0 = notepop's default

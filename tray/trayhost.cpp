@@ -36,8 +36,21 @@
 //   running it also shows the icon as a small notice (notepop.h); choosing
 //   the notice opens the bar. Closing the bar clears all marks. The pixels
 //   are compared, because programs send the same picture again and again.
-//   In trayhost.ini, [marks] changed=0 turns this off, and quiet=a.exe,b.exe
-//   names programs whose icons change all the time and are never marked.
+//   In trayhost.ini, [marks] changed=0 turns this off.
+//
+//   Each icon is in one of three modes:
+//     normal  marked when it changes, as above
+//     quiet   never marked, never shown outside the bar ([marks] quiet=a.exe,b.exe)
+//     live    shown all the time in notepop's strip with its current picture,
+//             and not treated as a notice: no mark, and closing the bar leaves
+//             it there. A click or right-click on it in the strip goes
+//             straight to the icon's program.
+//   An icon becomes live by itself when it changes often ([marks] often=5:
+//   five changes within a minute; 0 = never), and is an ordinary icon again
+//   when it has been still for a while (still=600, in seconds). live=a.exe
+//   makes a program's icons live always; normal=a.exe keeps them normal however
+//   often they change. The [marks] settings are read at start and each time
+//   the bar opens.
 //
 // Usage
 //   trayhost.exe [--log FILE] [--pos RIGHT BOTTOM] [--keys]
@@ -125,6 +138,11 @@ struct TrayIcon { // one of traycore's records, plus where this program draws it
     int titlePx = 0;  // width of the title text in list view, before it is cut to fit
     UINT64 look = 0;      // what the picture looks like (a number made from its pixels), 0 = not known
     bool changed = false; // the picture changed while the list was closed, and the list was not opened since
+    bool live = false;        // live mode: notepop shows it all the time, and it is never marked
+    bool liveSent = false;    // notepop has its current picture
+    UINT burst = 0;           // picture changes since burstStart
+    ULONGLONG burstStart = 0; // tick count
+    ULONGLONG lastChange = 0; // tick count of the last picture change
 
     // An icon is listed only when it can be used. Without a callback message there
     // is no way to tell its program about a click: that is the case for icons that
@@ -176,6 +194,11 @@ static FILE* g_log;
 static std::wstring g_iniPath;
 static bool g_markChanges = true;         // setting: mark icons that changed their picture while the list was closed
 static std::vector<std::wstring> g_quiet; // setting: programs whose icons are never marked (lower case file names)
+static std::vector<std::wstring> g_live;   // setting: programs whose icons are always live
+static std::vector<std::wstring> g_normal; // setting: programs whose icons never become live by themselves
+static UINT g_often = 5;                   // setting: this many changes within a minute make an icon live, 0 = never
+static UINT g_stillSec = 600;              // setting: a live icon that did not change for this long is ordinary again
+static HWND g_notepop;                     // notepop's window when last looked
 static UINT g_msgChosen;                  // notepop: the user chose one of our notices
 
 static void Log(const wchar_t* fmt, ...) {
@@ -525,6 +548,11 @@ static LRESULT SendCore(UINT msg, WPARAM wp, LPARAM lp) {
 // orange dot in the list, and a small notice through notepop.exe when that is
 // running. Opening the list and closing it again clears all marks.
 // Programs resend the same picture all the time, so the pixels are compared.
+//
+// An icon that changes often (a network or CPU meter, an animation) would be
+// marked all the time, which says nothing. Such an icon is "live" instead:
+// notepop shows it all the time with its current picture, as a small tray of
+// the busiest icons, and it is not marked. See the top of this file.
 
 // A number made from the icon's pixels, drawn at 16 x 16. 0 when it cannot be drawn.
 static UINT64 IconLook(HICON icon) {
@@ -561,19 +589,19 @@ static UINT64 IconLook(HICON icon) {
 
 static UINT64 IconKey(const TrayIcon& ic) { return ((UINT64)ic.slot << 32) | ic.generation; } // names the icon in a notice
 
-static bool IsQuietProgram(const std::wstring& exe) {
+enum { kMaxLive = 8 }; // icons that become live by themselves; notepop's strip has room for 12 items
+
+static bool InProgramList(const std::vector<std::wstring>& list, const std::wstring& exe) {
     std::wstring lower = exe;
     for (wchar_t& c : lower) c = (wchar_t)towlower(c);
-    return std::find(g_quiet.begin(), g_quiet.end(), lower) != g_quiet.end();
+    return std::find(list.begin(), list.end(), lower) != list.end();
 }
 
-// Settings: [marks] changed=0 turns the marks off; quiet=a.exe,b.exe names
-// programs whose icons change all the time and are not worth a mark.
-static void ReadMarkSettings() {
-    g_markChanges = GetPrivateProfileIntW(L"marks", L"changed", 1, g_iniPath.c_str()) != 0;
+// Reads a list of program file names, "a.exe,b.exe", from [marks] in the ini.
+static void ReadProgramList(const wchar_t* key, std::vector<std::wstring>* list) {
     wchar_t buf[1024];
-    GetPrivateProfileStringW(L"marks", L"quiet", L"", buf, ARRAYSIZE(buf), g_iniPath.c_str());
-    g_quiet.clear();
+    GetPrivateProfileStringW(L"marks", key, L"", buf, ARRAYSIZE(buf), g_iniPath.c_str());
+    list->clear();
     std::wstring name;
     for (const wchar_t* p = buf;; ++p) {
         if (*p && *p != L',' && *p != L';') {
@@ -581,22 +609,86 @@ static void ReadMarkSettings() {
             continue;
         }
         while (!name.empty() && iswspace(name.back())) name.pop_back();
-        if (!name.empty()) g_quiet.push_back(name);
+        if (!name.empty()) list->push_back(name);
         name.clear();
         if (!*p) break;
     }
 }
 
-// The list was opened and closed: the user has seen every mark.
+// Settings in [marks]: changed=0 turns the marks off; quiet=, live= and normal=
+// name programs for the three modes; often= and still= say when an icon becomes
+// live by itself and when it stops being live.
+static void ReadMarkSettings() {
+    g_markChanges = GetPrivateProfileIntW(L"marks", L"changed", 1, g_iniPath.c_str()) != 0;
+    g_often = GetPrivateProfileIntW(L"marks", L"often", 5, g_iniPath.c_str());
+    g_stillSec = GetPrivateProfileIntW(L"marks", L"still", 600, g_iniPath.c_str());
+    ReadProgramList(L"quiet", &g_quiet);
+    ReadProgramList(L"live", &g_live);
+    ReadProgramList(L"normal", &g_normal);
+}
+
+// The list was opened and closed: the user has seen every mark. Live icons are
+// not notices and stay in notepop's strip.
 static void ClearMarks() {
     bool any = false;
     for (TrayIcon& ic : g_icons) {
-        any = any || ic.changed;
+        if (!ic.changed) continue;
+        any = true;
         ic.changed = false;
+        NotePopRemove(g_bar, IconKey(ic));
     }
-    if (!any) return;
-    NotePopClear(g_bar);
-    Log(L"marks cleared");
+    if (any) Log(L"marks cleared");
+}
+
+// Should this icon be live now? "differs": its picture has just changed.
+// "liveCount": how many icons are live already.
+static bool WantsLive(const TrayIcon& ic, bool differs, ULONGLONG now, int liveCount) {
+    if (InProgramList(g_quiet, ic.exe)) return false;
+    if (InProgramList(g_live, ic.exe)) return true;
+    if (!g_often || InProgramList(g_normal, ic.exe)) return false;
+    if (ic.live) return now - ic.lastChange < (ULONGLONG)g_stillSec * 1000; // until it has been still for a while
+    return differs && ic.burst >= g_often && liveCount < kMaxLive;
+}
+
+static void SendLive(TrayIcon* ic) {
+    ic->liveSent = NotePopShow(g_bar, IconKey(*ic), RowTitle(*ic).c_str(), ic->exe.c_str(), ic->icon, NOTEPOP_LIVE);
+}
+
+// Moves an icon into live mode or out of it. Going live turns its notice, if it
+// has one, into the live item (same key); leaving takes the item out of the strip.
+static void SetLive(TrayIcon* ic, bool live) {
+    if (ic->live == live) return;
+    Log(L"live %s: slot %u \"%s\" (%s)%s", live ? L"on" : L"off", ic->slot, RowTitle(*ic).c_str(), ic->exe.c_str(),
+        !live ? L"" : InProgramList(g_live, ic->exe) ? L", listed" : L", changes often");
+    ic->live = live;
+    ic->liveSent = false;
+    ic->changed = false;
+    ic->burst = 0;
+    if (live) SendLive(ic);
+    else NotePopRemove(g_bar, IconKey(*ic));
+}
+
+static int LiveCount() {
+    int n = 0;
+    for (const TrayIcon& ic : g_icons) n += ic.live ? 1 : 0;
+    return n;
+}
+
+// Once a second: live icons that have been still for long enough, or that the
+// settings no longer want live, become ordinary; programs listed as live get
+// their icons shown; and a notepop that started after us is given the live icons.
+static void CheckLive() {
+    const HWND pop = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr);
+    const bool another = pop != g_notepop;
+    g_notepop = pop;
+    const ULONGLONG now = GetTickCount64();
+    for (TrayIcon& ic : g_icons) {
+        const bool want = ic.shown() && WantsLive(ic, false, now, LiveCount());
+        if (want != ic.live) SetLive(&ic, want);
+        if (!ic.live) continue;
+        if (another) ic.liveSent = false;
+        if (!ic.liveSent && pop) SendLive(&ic);
+    }
 }
 
 // Rebuilds g_icons from traycore's records. Programs update their icon or tooltip
@@ -634,6 +726,8 @@ static void SyncIcons() {
     }
 
     // What each icon looks like now, against what it looked like before.
+    const ULONGLONG now = GetTickCount64();
+    int liveCount = LiveCount();
     for (TrayIcon& ic : next) {
         const TrayIcon* was = nullptr;
         for (const TrayIcon& old : g_icons)
@@ -641,19 +735,46 @@ static void SyncIcons() {
         if (was) {
             ic.look = was->look;
             ic.changed = was->changed;
+            ic.live = was->live;
+            ic.liveSent = was->liveSent;
+            ic.burst = was->burst;
+            ic.burstStart = was->burstStart;
+            ic.lastChange = was->lastChange;
         }
-        if (!ic.shown()) continue;
+        if (!ic.shown()) {
+            if (ic.live) { // an icon that cannot be used has no place in the strip
+                SetLive(&ic, false);
+                --liveCount;
+            }
+            continue;
+        }
         const UINT64 look = IconLook(ic.icon);
         if (!look) continue;
         const bool differs = was && was->look && look != was->look;
         ic.look = look;
-        if (!differs || !g_markChanges || BarVisible() || IsQuietProgram(ic.exe)) continue;
+        if (differs) { // how often it changes: counted in one-minute stretches
+            if (now - ic.burstStart > 60000) {
+                ic.burstStart = now;
+                ic.burst = 0;
+            }
+            ++ic.burst;
+            ic.lastChange = now;
+        }
+        const bool wantLive = WantsLive(ic, differs, now, liveCount);
+        if (wantLive != ic.live) {
+            liveCount += wantLive ? 1 : -1;
+            SetLive(&ic, wantLive); // also sends the picture
+        } else if (ic.live && (differs || !ic.liveSent)) {
+            SendLive(&ic);
+        }
+        if (ic.live) continue; // not a notice: no mark
+        if (!differs || !g_markChanges || BarVisible() || InProgramList(g_quiet, ic.exe)) continue;
         if (!ic.changed) Log(L"mark: slot %u \"%s\" (%s) changed its picture", ic.slot, RowTitle(ic).c_str(), ic.exe.c_str());
         ic.changed = true;
         NotePopShow(g_bar, IconKey(ic), RowTitle(ic).c_str(), ic.exe.c_str(), ic.icon, NOTEPOP_QUIET); // also updates the picture
     }
-    for (const TrayIcon& old : g_icons) { // a marked icon that is gone takes its notice along
-        if (!old.changed) continue;
+    for (const TrayIcon& old : g_icons) { // a marked or live icon that is gone takes its notice along
+        if (!old.changed && !old.live) continue;
         bool still = false;
         for (const TrayIcon& ic : next) still = still || (ic.slot == old.slot && ic.generation == old.generation);
         if (!still) NotePopRemove(g_bar, IconKey(old));
@@ -736,6 +857,21 @@ static void ConnectCore() {
 // WM_CONTEXTMENU after a right one.
 static void NotifyIcon(const TrayIcon& ic, UINT event, POINT screenPt) {
     SendCore(TC_EVENT, IconParam(ic, (UINT)MAKELONG(screenPt.x, screenPt.y)), MAKELPARAM(event, 1));
+}
+
+// A click on a live icon in notepop's strip. The mouse is on that icon, so a
+// menu the program opens at the mouse position appears there.
+static void ClickFromStrip(const TrayIcon& icon, bool right) {
+    const TrayIcon ic = icon; // copy: the list may change while we notify
+    POINT pt = {};
+    GetCursorPos(&pt);
+    // notepop let us take the foreground; pass that on to the icon's program,
+    // or its menu would not close when the user clicks elsewhere.
+    const BOOL allowed = ic.pid ? AllowSetForegroundWindow(ic.pid) : FALSE;
+    Log(L"strip %s click -> hwnd=%p id=%u ver=%u \"%s\" (foreground handoff=%d)", right ? L"right" : L"left", ic.hwnd, ic.id,
+        ic.version, ic.tip.c_str(), allowed);
+    NotifyIcon(ic, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, pt);
+    NotifyIcon(ic, right ? WM_RBUTTONUP : WM_LBUTTONUP, pt);
 }
 
 static void SetHover(int index, POINT screenPt) {
@@ -840,7 +976,10 @@ static void EnterKeyMode() {
     const HWND fg = GetForegroundWindow();
     if (fg != g_bar) g_prevForeground = fg;
     const bool opened = PopupMode() && !g_shown;
-    if (opened) ShowPopup();
+    if (opened) {
+        ReadMarkSettings(); // lists edited in the ini take effect without a restart
+        ShowPopup();
+    }
     g_inviting = true;
     const bool activated = ActivateBar();
     g_inviting = false;
@@ -1364,8 +1503,14 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (g_msgChosen && msg == g_msgChosen) {
-        // The user chose our notice in notepop: open the list. It opens with a
-        // marked icon selected; closing it clears the marks and the notices.
+        // The user chose one of our items in notepop. A live icon gets the click
+        // itself. A notice opens the list: it opens with a marked icon selected,
+        // and closing it clears the marks and the notices.
+        for (const TrayIcon& ic : g_icons) {
+            if (!ic.live || IconKey(ic) != (UINT64)wp) continue;
+            ClickFromStrip(ic, lp == NOTEPOP_BUTTON_RIGHT);
+            return 0;
+        }
         Log(L"notice chosen (key %llX)", (UINT64)wp);
         if (PopupMode() && !g_shown) EnterKeyMode();
         return 0;
@@ -1543,6 +1688,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerCore) {
             ConnectCore();
+            CheckLive();
         } else if (wp == kTimerHover) {
             OnHoverTimer();
         } else if (wp == kTimerRegain) {
@@ -1660,6 +1806,7 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
     g_msgCoreChanged = RegisterWindowMessageW(TRAYCORE_CHANGED_MSG);
     g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
     ReadMarkSettings();
+    g_notepop = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr); // CheckLive() notices when another one starts
 
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.hInstance = inst;

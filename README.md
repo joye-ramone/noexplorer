@@ -300,9 +300,29 @@ notice in the corner of the screen; choosing the notice opens the list.
 Opening the list and closing it again clears all marks.
 
 Programs send the same picture again and again, so the pixels are compared,
-not the update itself. A program whose icon changes all the time (a meter, an
-animation) can be left out with `quiet=` in the ini, and `changed=0` turns the
-marks off.
+not the update itself. `changed=0` in the ini turns the marks off.
+
+### Three modes for an icon
+
+A mark only says something for an icon that changes now and then. So each
+icon is in one of three modes:
+
+| Mode | What you see | How an icon gets it |
+|---|---|---|
+| normal | Marked when it changes, as above | Every icon, unless one of the others applies |
+| quiet | Never marked, only in the list | `quiet=a.exe` in the ini |
+| live | Always in notepop's strip with its current picture. Not a notice: no mark, no orange line, and closing the list leaves it there | By itself when it changes often, or `live=a.exe` in the ini |
+
+The live icons work as a small tray of the busiest icons. A click or a
+right-click on one in the strip goes straight to the icon's program, as a
+click on the real tray icon would; the list does not open.
+
+An icon becomes live by itself after five changes within a minute (`often=5`;
+`often=0` turns this off), and is an ordinary icon again when it has not
+changed for ten minutes (`still=600`, in seconds). At most eight icons are live
+this way at a time. `normal=a.exe` keeps a program's icons in normal mode
+however often they change: use it for a program that blinks its icon to get
+your attention, which would otherwise count as "changes often".
 
 ### Options
 
@@ -335,13 +355,20 @@ hotkey=Win+Shift+B
 [marks]
 changed=1
 quiet=meter.exe,other.exe
+live=vpn.exe
+normal=chat.exe
+often=5
+still=600
 ```
 
 `right` / `bottom` are the position used when the list is always visible,
 `view` is `list` or `bar`, and `popup=1` means "show only on the hotkey".
-`[marks]` is optional: `changed=0` turns off the marks for changed icons, and
-`quiet` lists programs whose icons are never marked. Do not put comments after
-a value: they would be read as part of it.
+`[marks]` is optional: `changed=0` turns off the marks for changed icons;
+`quiet`, `live` and `normal` list programs for the
+[three modes](#three-modes-for-an-icon), and `often` and `still` say when an
+icon becomes live by itself and when it stops. `[marks]` is read at start and
+each time the list opens, so a changed list needs no restart. Do not put
+comments after a value: they would be read as part of it.
 
 ## Using traycore from another program
 
@@ -427,6 +454,15 @@ are not in the repository: a test icon that changes its picture (mark, notice,
 selection, clearing), and a test window that sets progress and an overlay
 icon. The automated test has one new check (the full path of an icon's
 program) and has not been run since.
+
+The three modes were checked with another script and a test icon: one change
+gives a notice, many changes make the icon live, the live icon stays after the
+list was closed, a click and a right-click on it in the strip reach the icon's
+program, it leaves the strip when it has been still, `normal=`, `quiet=` and
+`live=` do what they say, and a notepop started later gets the live icons. The
+clicks in that test were posted messages and the test icon has no menu: whether
+a real program's menu opens at the strip and closes properly has not been
+tried.
 
 Not checked yet:
 
@@ -632,11 +668,19 @@ when to show it, when to take it away, and what happens when it is chosen.
   the notice is dismissed with a right-click.
 - A click on a notice, or the hotkey (Win+Shift+G, the newest notice), tells
   the sender, which then does what the notice is about.
-- notepop never takes the keyboard, and is hidden while there are no notices.
+- notepop never takes the keyboard, and is hidden while there is nothing to
+  show.
+- A program can also keep **live items** in the strip: icons that are not
+  notices and stay until the program takes them away. They have no orange
+  line and sit at the corner end of the strip, so they do not move when
+  notices come and go. The hotkey passes them by, and both mouse buttons are
+  passed to the sender.
 
 Who sends notices today: `taskpop` for a flashing window (a card), `trayhost`
-for a tray icon that changed its picture (icon only). Both work without
-notepop; the marks in their lists do not depend on it.
+for a tray icon that changed its picture (icon only). `trayhost` also keeps
+tray icons that change often as live items
+([three modes](#three-modes-for-an-icon)). Both work without notepop; the
+marks in their lists do not depend on it.
 
 ```powershell
 cmd /c ".\notepop\build.bat"
@@ -673,6 +717,9 @@ NotePopClear(myWindow);                                          // all of mine
 
 UINT chosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
 // myWindow receives "chosen" with wParam = key when the user picks the notice
+
+NotePopShow(myWindow, key, L"Title", L"", icon, NOTEPOP_LIVE);   // a live item: stays, is not a notice
+// "chosen" then has lParam = NOTEPOP_BUTTON_LEFT or NOTEPOP_BUTTON_RIGHT
 ```
 
 `key` is the sender's own number for the notice; showing the same key again
@@ -681,7 +728,8 @@ queued.
 
 Checked with a script: a notice from the command line, the corner, the card
 shrinking to an icon, right-click, and the notices of `taskpop` and `trayhost`.
-Not checked: several notices at once, the hotkey, other corners, mixed DPI.
+Live items were checked through `trayhost`. Not checked: several notices at
+once, live items next to notices, the hotkey, other corners, mixed DPI.
 
 # Taskbar button extras: what was found
 

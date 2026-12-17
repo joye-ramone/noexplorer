@@ -16,10 +16,16 @@
 //   sender, which then does the right thing (switches to the window, opens its
 //   list).
 //
+//   A program can also keep live items in the strip: icons that are not notices
+//   and stay until the program takes them away (trayhost does this for tray
+//   icons that change often). They have no orange line and sit at the corner
+//   end of the strip, so they do not move when notices come and go.
+//
 // Use
 //     click on a notice         choose it (the sender acts on it)
 //     the hotkey                choose the newest notice
 //     right-click on a notice   remove it without doing anything
+//     click or right-click on a live item   passed to the sender
 //
 // Usage
 //   notepop.exe [--log FILE] [--hotkey COMBO]
@@ -69,6 +75,7 @@ struct Item { // one notice
     std::wstring title, text;
     HICON icon = nullptr;    // our own copy, or null for the default icon
     bool quiet = false;      // never a card
+    bool live = false;       // not a notice: an icon that stays (NOTEPOP_LIVE)
     ULONGLONG cardUntil = 0; // tick count until which it is a card
     bool card = false;       // how it was laid out
     RECT rc = {};            // its place in the strip
@@ -109,7 +116,7 @@ static std::wstring BoundedString(const WCHAR* s, size_t cap) {
     return std::wstring(s, n);
 }
 
-static bool IsCard(const Item& item) { return !item.quiet && GetTickCount64() < item.cardUntil; }
+static bool IsCard(const Item& item) { return !item.quiet && !item.live && GetTickCount64() < item.cardUntil; }
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -140,12 +147,25 @@ static void Layout() {
     UINT dpiX = 96, dpiY = 96;
     if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) g_dpi = dpiX;
 
+    wchar_t corner[32];
+    GetPrivateProfileStringW(L"place", L"corner", L"bottom-right", corner, ARRAYSIZE(corner), g_iniPath.c_str());
+    const bool top = _wcsnicmp(corner, L"top", 3) == 0;
+    const bool left = wcsstr(corner, L"left") != nullptr;
+
+    // Live items take the end of the strip that is in the corner, notices the
+    // other end: the live ones then stay where they are when notices come and go.
+    std::vector<size_t> order;
+    for (int pass = 0; pass < 2; ++pass)
+        for (size_t i = 0; i < g_items.size(); ++i)
+            if (g_items[i].live == (left ? pass == 0 : pass == 1)) order.push_back(i);
+
     EnsureFont();
     HDC dc = GetDC(g_wnd);
     HGDIOBJ oldFont = SelectObject(dc, g_font);
     const int height = StripHeight();
     int x = 0;
-    for (Item& item : g_items) {
+    for (size_t index : order) {
+        Item& item = g_items[index];
         item.card = IsCard(item);
         int width = height;
         if (item.card) {
@@ -160,10 +180,6 @@ static void Layout() {
     SelectObject(dc, oldFont);
     ReleaseDC(g_wnd, dc);
 
-    wchar_t corner[32];
-    GetPrivateProfileStringW(L"place", L"corner", L"bottom-right", corner, ARRAYSIZE(corner), g_iniPath.c_str());
-    const bool top = _wcsnicmp(corner, L"top", 3) == 0;
-    const bool left = wcsstr(corner, L"left") != nullptr;
     const int gap = Scale(12);
     const int px = left ? mi.rcWork.left + gap : mi.rcWork.right - gap - x;
     const int py = top ? mi.rcWork.top + gap : mi.rcWork.bottom - gap - height;
@@ -206,7 +222,12 @@ static void ShowNotice(const NotePopNotice& notice) {
     const HICON copy = theirs ? CopyIcon(theirs) : nullptr; // the sender may destroy its icon after this call
     int index = FindItem(sender, notice.key);
     if (index < 0) {
-        if (g_items.size() >= kMaxItems) RemoveAt(0, L"too many");
+        if (g_items.size() >= kMaxItems) { // the oldest notice makes room; a live item only when there is nothing else
+            int oldest = 0;
+            for (int i = (int)g_items.size() - 1; i >= 0; --i)
+                if (!g_items[i].live) oldest = i;
+            RemoveAt(oldest, L"too many");
+        }
         Item item;
         item.sender = sender;
         item.key = notice.key;
@@ -221,21 +242,23 @@ static void ShowNotice(const NotePopNotice& notice) {
     item.text = BoundedString(notice.text, ARRAYSIZE(notice.text));
     item.icon = copy;
     item.quiet = (notice.flags & NOTEPOP_QUIET) != 0;
-    Log(L"show sender=%p key=%llX%s \"%s\" \"%s\"", sender, notice.key, item.quiet ? L" quiet" : L"", item.title.c_str(),
-        item.text.c_str());
+    item.live = (notice.flags & NOTEPOP_LIVE) != 0;
+    Log(L"show sender=%p key=%llX%s \"%s\" \"%s\"", sender, notice.key, item.live ? L" live" : item.quiet ? L" quiet" : L"",
+        item.title.c_str(), item.text.c_str());
     Layout();
 }
 
-// The user chose a notice: tell its sender. A notice nobody answers for is done with.
-static void Choose(int index) {
+// The user chose a notice or a live item: tell its sender. One nobody answers for is done with.
+static void Choose(int index, int button) {
     if (index < 0 || index >= (int)g_items.size()) return;
     const Item item = g_items[index];
-    Log(L"chosen sender=%p key=%llX \"%s\"", item.sender, item.key, item.title.c_str());
+    Log(L"chosen%s sender=%p key=%llX \"%s\"", button == NOTEPOP_BUTTON_RIGHT ? L" (right button)" : L"", item.sender, item.key,
+        item.title.c_str());
     if (item.sender && IsWindow(item.sender)) {
         DWORD pid = 0;
         GetWindowThreadProcessId(item.sender, &pid);
         AllowSetForegroundWindow(pid); // the sender is about to bring a window forward
-        PostMessageW(item.sender, g_msgChosen, (WPARAM)item.key, 0);
+        PostMessageW(item.sender, g_msgChosen, (WPARAM)item.key, button);
     } else {
         RemoveAt(index, L"chosen, no sender");
         Layout();
@@ -366,9 +389,14 @@ static void Paint(HWND hwnd) {
         // A new notice shows by its colour, steadily: nothing blinks. When it has
         // had its time as a card it becomes a plain icon with the orange line.
         if (item.card) FillRect(mem, &item.rc, fresh);
-        if (i > 0) { // a hairline between neighbours
+        if (item.rc.left > 0) { // a hairline between neighbours
             const RECT line = {item.rc.left, item.rc.top + Scale(6), item.rc.left + 1, item.rc.bottom - Scale(8)};
             FillRect(mem, &line, border);
+        }
+        if (item.live) { // not a notice: the icon alone, in the middle
+            DrawIconEx(mem, item.rc.left + (height - size) / 2, item.rc.top + (height - size) / 2,
+                       item.icon ? item.icon : LoadIconW(nullptr, IDI_INFORMATION), size, size, 0, nullptr, DI_NORMAL);
+            continue;
         }
         const int lineTop = item.rc.bottom - 1 - Scale(2); // the orange line sits on the bottom edge
         const RECT mark = {item.rc.left + 1, lineTop, item.rc.right - 1, item.rc.bottom - 1};
@@ -424,7 +452,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout();
         return 1;
     case WM_HOTKEY:
-        if (wp == kHotkeyId) Choose((int)g_items.size() - 1); // the newest
+        if (wp == kHotkeyId) { // the newest notice; live items are not notices
+            for (int i = (int)g_items.size() - 1; i >= 0; --i) {
+                if (g_items[i].live) continue;
+                Choose(i, NOTEPOP_BUTTON_LEFT);
+                break;
+            }
+        }
         return 0;
     case kMsgReloadHotkey:
         ApplyHotkey(ReadHotkeySetting());
@@ -436,13 +470,15 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return MA_NOACTIVATE; // a click never takes the keyboard away from the user's window
     case WM_LBUTTONUP: {
         const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
-        Choose(HitTest(pt));
+        Choose(HitTest(pt), NOTEPOP_BUTTON_LEFT);
         return 0;
     }
     case WM_RBUTTONUP: {
         const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
         const int index = HitTest(pt);
-        if (index >= 0) {
+        if (index >= 0 && g_items[index].live) {
+            Choose(index, NOTEPOP_BUTTON_RIGHT); // the sender's icon, not ours to remove
+        } else if (index >= 0) {
             RemoveAt(index, L"dismissed");
             Layout();
         }
