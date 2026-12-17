@@ -13,6 +13,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 | Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [tray](tray) | Works, see below |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
 | Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
+| File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works in a test program, not yet tried in Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
 
 Each part has its own folder with its own sources and `build.bat`. Commands in
 this file are run from the repository's top folder.
@@ -743,3 +744,139 @@ Limits:
   Explorer's taskbar buttons. Reading them needs code inside Explorer, for
   example a [Windhawk](https://windhawk.net) mod, and a taskbar that still
   builds its buttons while hidden. Not built.
+
+# File dialogs: file-dialog-fixed-view
+
+Not a taskbar replacement, but the same kind of small fix: the Open / Save As
+dialog of every program should open **at the same large size, in Details view,
+with the same columns**.
+
+Windows does not do this. It remembers the dialog's size per program, and the
+view (icons or details, which columns, how wide) per folder, so the dialog looks
+different every time.
+
+## The kinds of file dialog
+
+| | Dialog | Who shows it | Covered |
+|---|---|---|---|
+| 1 | Modern Open / Save As | Most programs | Yes |
+| 2 | The same in "pick a folder" form | Most programs | Yes |
+| 3 | The older dialog with the places bar on the left | Programs that add their own controls to the dialog (AkelPad: code page and BOM) | Yes, can be switched off |
+| 4 | "Browse For Folder" tree | Old programs, installers | No. The Windhawk mod "Modernize Folder Picker Dialog" turns it into kind 2 |
+| 5 | The picker of store apps | Store apps; it is kind 1 shown by `PickerHost.exe` | Should be, not tried |
+| 6 | A dialog the program draws by itself | Some cross-platform programs | No, nothing to hook |
+
+Kinds 1, 2, 3 and 5 all list files with the same part of Windows (a window of
+class `SHELLDLL_DefView`), which is why one piece of code covers them.
+
+## How it works
+
+It is a [Windhawk](https://windhawk.net) mod: one file,
+[file-dialog-fixed-view.wh.cpp](filedlg/file-dialog-fixed-view.wh.cpp), that
+Windhawk compiles and loads into every program.
+
+1. The mod is told about every window the program creates (a hook on
+   `CreateWindowExW`). It only looks at file list windows.
+2. A moment later (a timer on the same thread, because the dialog is still
+   being put together) it checks that the list sits in a file dialog: the top
+   window is a dialog, and the list is where kind 1 or kind 3 keeps it. File
+   Explorer windows and the desktop do not match.
+3. It gives the dialog its size, once per dialog.
+4. It asks the dialog for its file list (message `WM_USER + 7`, the same one
+   File Explorer answers) and sets Details view, the columns and their widths,
+   and the sort order, through the documented interfaces `IFolderView2` and
+   `IColumnManager`.
+5. Opening another folder in the dialog creates a new list window, so steps 2
+   and 4 run again for it.
+
+No private Windows function is hooked, so there is nothing that breaks with a
+Windows update the way symbol hooks do.
+
+## Settings
+
+Set in Windhawk, on the mod's Settings tab.
+
+| Setting | Default | |
+|---|---|---|
+| Dialog size | 1400 x 900, centred | In pixels at 100 % scaling, never larger than the monitor's work area. Centred on the monitor of the program that opened the dialog |
+| Details view | on | |
+| Columns | Name 420, Date modified 150, Type 180, Size 100 | Windows property names (`System.ItemNameDisplay`, `System.DateModified`, ...) and widths. Only for folders on a disk: This PC, Network, libraries and search results keep their own columns |
+| Sort by | empty | A property name, for example `System.DateModified`; empty keeps the folder's order |
+| Also the older dialog | on | Kind 3 |
+
+## Try it
+
+Windhawk has no command to load a mod from a file, so this is done by hand:
+
+1. Open Windhawk and choose **Create a New Mod**.
+2. Replace everything in the editor with the contents of
+   `filedlg\file-dialog-fixed-view.wh.cpp`.
+3. Choose **Compile Mod** (Ctrl+B). The mod is loaded at once, also into
+   programs that are already running.
+4. Open a file dialog in a few programs: Notepad (kind 1), AkelPad (kind 3), a
+   store app (kind 5).
+5. **Exit Editing Mode**. The mod is now in Windhawk's list as a local mod, with
+   the settings above.
+
+If a program misbehaves, switch the mod off in Windhawk: it is unloaded from all
+programs at once. For the mod's messages, enable logging for the mod in
+Windhawk; each dialog it handles writes one line.
+
+## Test program
+
+`dlgtest.exe` is the mod's code in a normal program: it includes the mod file as
+it is, replaces Windhawk's functions with small stand-ins, shows one dialog,
+lets the mod work on it, writes down what the dialog looks like, and closes it
+after two seconds.
+
+    cmd /c filedlg\build.bat
+    filedlg\dlgtest.exe open report.txt
+    filedlg\dlgtest.exe old report.txt 2 size.width=1000 size.height=700
+
+The first word is the dialog: `open`, `save`, `folder` (kinds 1 and 2), `old`,
+`oldsave` (kind 3). `name=value` sets a setting of the mod; `test.folder=PATH`
+is where the dialog starts, `test.go=PATH` sends it to another folder after a
+second, `test.setmode=1` switches the view by hand after a second.
+
+`build.bat` also compiles the mod itself with Windhawk's compiler, for 64-bit
+and 32-bit programs, as a check that Windhawk will accept it.
+
+## Status of the mod
+
+Checked on Windows 11 build 26300 with `dlgtest.exe`:
+
+- kinds 1, 2 and 3, open and save: size, Details view, columns and widths set
+- a folder Windows remembered in icons view is switched to Details
+- a remembered size is replaced by the fixed one
+- after opening another folder in the dialog, the new folder is set up too
+- sort order set when asked for
+- This PC keeps its own columns
+- with "Also the older dialog" off, kind 3 is left alone
+- the mod file compiles with Windhawk's compiler (64-bit and 32-bit)
+
+Not checked:
+
+- the mod loaded by Windhawk into real programs. The test program learns about
+  new windows in another way than the mod does (see the comment in
+  `dlgtest.cpp`), so the hook itself has not run yet
+- AkelPad, store apps, 32-bit programs, a monitor with other scaling
+- switching the mod off while a dialog is open
+
+## Limits of the mod
+
+- The dialog can be seen at its old size for a moment before it is resized.
+- Changes made by hand in an open dialog (another view, a column width) last
+  until the next folder.
+- Windows still saves what it sees: the size per program, the view per folder.
+  After the mod is switched off, dialogs keep the last look until changed.
+- An older dialog (kind 3) that the program made with a fixed size is not
+  resized, because its controls would not follow. It still gets the view.
+- Kind 4 and kind 6 are not touched.
+
+## Files of the mod
+
+| File | |
+|---|---|
+| [file-dialog-fixed-view.wh.cpp](filedlg/file-dialog-fixed-view.wh.cpp) | The mod |
+| [dlgtest.cpp](filedlg/dlgtest.cpp) | The test program |
+| [build.bat](filedlg/build.bat) | Builds the test program, compile-checks the mod |
