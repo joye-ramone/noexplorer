@@ -1,0 +1,144 @@
+// traycore.h - how a program talks to traycore.exe, the tray icon recorder.
+//
+// traycore.exe runs hidden from logon on. It receives what every program sends
+// to the taskbar's notification area (Shell_NotifyIcon), keeps one record per
+// icon, and passes everything on to Explorer. It shows nothing and has no
+// settings. Any program of the same user can read the records and act on them.
+//
+// READING THE ICONS
+//   The records are one block of shared memory, laid out as TrayCoreData:
+//
+//       HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, TRAYCORE_MAPPING_NAME);
+//       const TrayCoreData* shared = (const TrayCoreData*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+//       TrayCoreData copy;
+//       if (TrayCoreRead(shared, &copy)) { /* use copy.icons[] where used != 0 */ }
+//
+//   It is read-only for everyone but traycore. "sequence" changes with every
+//   update and is odd while an update is being written; TrayCoreRead() takes a
+//   copy that is not torn by an update. Show the icons in ascending "order".
+//   "hicon" is an icon handle owned by traycore: draw it with DrawIconEx, never
+//   destroy it. It is replaced whenever the program changes its icon.
+//
+// BEING TOLD ABOUT CHANGES
+//   Either compare "sequence" from time to time, or subscribe a window:
+//
+//       HWND core = FindWindowW(TRAYCORE_WINDOW_CLASS, NULL);
+//       UINT changed = RegisterWindowMessageW(TRAYCORE_CHANGED_MSG);
+//       SendMessageW(core, TC_SUBSCRIBE, (WPARAM)myWindow, 1);
+//       // myWindow now receives "changed" (wParam = sequence) after every update
+//
+// CLICKING AN ICON
+//   An icon is named by its slot (index into icons[]) and that slot's generation,
+//   so a click meant for an icon that has just gone never reaches its successor:
+//
+//       AllowSetForegroundWindow(icon.pid);  // lets the program's menu take the keyboard
+//       SendMessageW(core, TC_CLICK, TrayCoreIconParam(slot, icon.generation, 0), TC_CLICK_RIGHT);
+//
+//   The program is told the mouse pointer's position, and most programs open their
+//   menu there, so put the pointer where the menu should appear first. An icon
+//   whose callbackMsg is 0 cannot be clicked (traycore never learned how).
+//
+// The remaining commands are for a program that displays the icons itself.
+
+#pragma once
+#include <windows.h>
+
+#define TRAYCORE_WINDOW_CLASS L"TrayCore"               // class of traycore's command window
+#define TRAYCORE_MAPPING_NAME L"Local\\TrayCore.Data.1" // name of the shared memory
+#define TRAYCORE_CHANGED_MSG  L"TrayCore.Changed"       // registered message sent to subscribers
+#define TRAYCORE_MAGIC   0x43595254u                    // "TRYC"
+#define TRAYCORE_VERSION 1u
+#define TRAYCORE_SLOTS   128u
+
+// TrayCoreIcon::flags
+#define TRAYCORE_HIDDEN  1u // the program asked for the icon not to be shown (NIS_HIDDEN)
+#define TRAYCORE_SHOWTIP 2u // a version-4 icon that still wants the standard tooltip
+#define TRAYCORE_HASGUID 4u // the icon is identified by "guid" instead of hwnd + id
+
+struct TrayCoreIcon {
+    UINT32 used;        // 0: the slot is free and the other fields mean nothing
+    UINT32 generation;  // changes each time the slot is given to another icon
+    UINT32 order;       // registration order: show icons by ascending order
+    UINT32 hwnd;        // the program's window (window handles fit in 32 bits)
+    UINT32 id;          // the program's own number for this icon
+    UINT32 callbackMsg; // message the program wants for input; 0 = cannot be clicked
+    UINT32 version;     // 0 (legacy), 3 or 4: decides the form of the callback
+    UINT32 flags;       // TRAYCORE_HIDDEN, TRAYCORE_SHOWTIP, TRAYCORE_HASGUID
+    UINT32 pid;         // process that owns hwnd
+    UINT32 hicon;       // icon handle owned by traycore, 0 if none
+    GUID guid;
+    WCHAR tip[128];     // tooltip, may hold several lines
+    WCHAR exe[64];      // file name of the owning program, "" if unknown
+};
+
+struct TrayCoreData {
+    UINT32 magic;      // TRAYCORE_MAGIC
+    UINT32 version;    // TRAYCORE_VERSION
+    UINT32 size;       // sizeof(TrayCoreData)
+    UINT32 slotCount;  // TRAYCORE_SLOTS
+    volatile LONG sequence; // odd while traycore is writing; changes with every update
+    UINT32 coreWindow; // traycore's command window, 0 when traycore is not running
+    UINT32 corePid;
+    UINT32 reserved;
+    TrayCoreIcon icons[TRAYCORE_SLOTS];
+};
+
+// Commands: messages for traycore's command window. Each returns 1 when done, 0
+// when the icon named no longer exists (or cannot be clicked).
+//
+// TC_SUBSCRIBE  wParam = window, lParam = 1 to subscribe, 0 to unsubscribe.
+// TC_CLICK      wParam = TrayCoreIconParam(slot, generation, 0), lParam = TC_CLICK_*.
+//               A whole click at the mouse pointer's position.
+// TC_EVENT      wParam = TrayCoreIconParam(slot, generation, point), lParam = MAKELPARAM(event, havePoint).
+//               One input event on the icon, the way the taskbar reports it: a mouse
+//               message (WM_MOUSEMOVE, WM_LBUTTONDOWN, ...) or NIN_POPUPOPEN / NIN_POPUPCLOSE.
+//               traycore adds what the taskbar adds: NIN_SELECT after WM_LBUTTONUP and
+//               WM_CONTEXTMENU after WM_RBUTTONUP, for icons of version 3 and up.
+//               point = MAKELONG(x, y) in screen coordinates; with havePoint = 0 the
+//               mouse pointer's position is used.
+// TC_SETRECT    wParam = TrayCoreIconParam(slot, generation, MAKELONG(left, top)),
+//               lParam = 1 if the icon is displayed there, 0 if it is not displayed.
+// TC_SETSIZE    lParam = MAKELPARAM(width, height) of a displayed icon.
+//               These two let traycore answer a program that asks where its icon is
+//               (Shell_NotifyIconGetRect). Without them Explorer's answer is given.
+//               They are forgotten once no subscriber is left, so subscribe first.
+// TC_RELOAD     Asks every running program to register its icons again.
+// WM_CLOSE      Ends traycore.
+#define TC_SUBSCRIBE (WM_APP + 1)
+#define TC_CLICK     (WM_APP + 2)
+#define TC_EVENT     (WM_APP + 3)
+#define TC_SETRECT   (WM_APP + 4)
+#define TC_SETSIZE   (WM_APP + 5)
+#define TC_RELOAD    (WM_APP + 6)
+
+#define TC_CLICK_LEFT   0
+#define TC_CLICK_RIGHT  1
+#define TC_CLICK_DOUBLE 2
+
+// Names an icon in a command: slot in bits 0-15, the low half of its generation in
+// bits 16-31, and 32 bits that depend on the command above that.
+static_assert(sizeof(WPARAM) == 8, "traycore's commands need a 64-bit program");
+inline WPARAM TrayCoreIconParam(UINT slot, UINT generation, UINT extra) {
+    return (WPARAM)(((unsigned __int64)extra << 32) | ((unsigned __int64)(generation & 0xFFFF) << 16) | (slot & 0xFFFF));
+}
+
+// Copies the shared records. Returns false when the memory is not traycore's, or
+// when no clean copy could be taken (traycore was writing the whole time).
+inline bool TrayCoreRead(const TrayCoreData* shared, TrayCoreData* copy) {
+    if (!shared || shared->magic != TRAYCORE_MAGIC || shared->version != TRAYCORE_VERSION ||
+        shared->size != sizeof(TrayCoreData))
+        return false;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        const LONG before = shared->sequence;
+        if (!(before & 1)) {
+            memcpy(copy, shared, sizeof(TrayCoreData));
+            MemoryBarrier();
+            if (shared->sequence == before) {
+                copy->sequence = before;
+                return true;
+            }
+        }
+        Sleep(0);
+    }
+    return false;
+}

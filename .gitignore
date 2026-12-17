@@ -1,0 +1,9 @@
+# Build outputs (build.bat makes them again)
+*.exe
+*.obj
+*.pdb
+*.ilk
+
+# Made while running: the list's saved position and settings, and logs
+trayhost.ini
+*.log
