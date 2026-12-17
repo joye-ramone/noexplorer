@@ -25,6 +25,20 @@
 //   A click on a row switches to that window. A minimized window has a grey
 //   title. A blue mark shows the window that had the keyboard.
 //
+// Windows that want attention
+//   A window that flashes (what made its taskbar button blink) is remembered
+//   until it is activated or closed. Its row is orange, and the list
+//   opens with that row selected. While the list is closed, a notice is shown
+//   through notepop.exe, if that is running (see notepop.h); choosing the
+//   notice switches to the window.
+//
+// Progress and overlay icons
+//   What programs put on their taskbar button (a progress bar, a small icon on
+//   top of the program's icon) is shown in the row: a bar under the title with
+//   the percentage, and the small icon on the corner of the row's icon. This
+//   comes from traycore.exe's records (traycore.h); without traycore running
+//   the rows just do not have it.
+//
 // Usage
 //   taskpop.exe [--log FILE] [--hotkey COMBO]
 //   taskpop.exe                 while it is running: open the list
@@ -49,6 +63,8 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "../notepop/notepop.h"
+#include "../tray/traycore.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -59,7 +75,7 @@
 static const wchar_t kWindowClass[] = L"TaskPopWindow";
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+Q";
 enum { kHotkeyId = 1 };
-enum { kTimerRefresh = 1 };
+enum { kTimerRefresh = 1, kTimerAttention = 2 };
 enum : UINT { kMsgShow = WM_APP + 1, kMsgReloadHotkey = WM_APP + 2 };
 
 struct Row { // one open window
@@ -71,9 +87,21 @@ struct Row { // one open window
     HICON icon = nullptr;
     bool ownIcon = false; // loaded from the program file: ours to destroy
     bool minimized = false;
+    bool attention = false; // it flashed and has not been activated since
+    UINT progressState = 0; // TRAYCORE_PROGRESS_*, 0 = no progress shown
+    UINT progressValue = 0; // 0 .. TRAYCORE_PROGRESS_FULL
+    HICON overlay = nullptr; // small icon the program put on its taskbar button; traycore's, only drawn here
+};
+
+struct Attention { // a window that wants the user
+    HWND hwnd;
+    bool noticed; // notepop has taken the notice for it
 };
 
 static HWND g_wnd;
+static std::vector<Attention> g_attention;
+static UINT g_msgShell;  // Windows' reports about top-level windows ("SHELLHOOK")
+static UINT g_msgChosen; // notepop: the user chose one of our notices
 static std::vector<Row> g_rows;
 static int g_sel;     // selected row
 static int g_top;     // first row drawn (the list scrolls when it is taller than the monitor allows)
@@ -108,6 +136,7 @@ static int Scale(int v) { return MulDiv(v, (int)g_dpi, 96); }
 static int IconSize() { return GetSystemMetricsForDpi(SM_CXSMICON, g_dpi); }
 static int RowHeight() { return IconSize() + Scale(10); }
 static int Margin() { return Scale(4); }
+static int IconLeft() { return Scale(13); } // from the row's left edge; the mark sits in this space
 
 // ---------------------------------------------------------------------------
 // The open windows
@@ -216,12 +245,110 @@ static void FreeRows() {
     g_rows.clear();
 }
 
+// ---------------------------------------------------------------------------
+// Progress and overlay icons, from traycore's records
+// ---------------------------------------------------------------------------
+
+static HANDLE g_tasksMap;
+static const TrayCoreTasks* g_tasksShared; // traycore's shared memory, null until traycore has run once
+static TrayCoreTasks g_tasks;              // our copy of it
+static bool g_haveTasks;                   // g_tasks holds a good copy
+
+// Takes a fresh copy of the records. traycore may start after this program,
+// so its memory is looked for until it is there.
+static void ReadTaskExtras() {
+    g_haveTasks = false;
+    if (!g_tasksShared) {
+        g_tasksMap = OpenFileMappingW(FILE_MAP_READ, FALSE, TRAYCORE_TASKS_MAPPING_NAME);
+        if (!g_tasksMap) return;
+        g_tasksShared = (const TrayCoreTasks*)MapViewOfFile(g_tasksMap, FILE_MAP_READ, 0, 0, 0);
+        if (!g_tasksShared) {
+            CloseHandle(g_tasksMap);
+            g_tasksMap = nullptr;
+            return;
+        }
+    }
+    g_haveTasks = TrayCoreReadTasks(g_tasksShared, &g_tasks);
+}
+
+// The record for a listed window. Programs name their main window, or a window
+// inside it.
+static const TrayCoreTask* TaskExtras(HWND h) {
+    if (!g_haveTasks) return nullptr;
+    for (const TrayCoreTask& task : g_tasks.tasks) {
+        if (!task.used) continue;
+        const HWND named = (HWND)(LONG_PTR)(LONG)task.hwnd;
+        if (named == h || GetAncestor(named, GA_ROOT) == h) return &task;
+    }
+    return nullptr;
+}
+
+static bool ShowsPercent(UINT state) { return state != TRAYCORE_PROGRESS_NONE && state != TRAYCORE_PROGRESS_INDETERMINATE; }
+static int Percent(UINT value) { return (int)MulDiv((int)std::min<UINT>(value, TRAYCORE_PROGRESS_FULL), 100, TRAYCORE_PROGRESS_FULL); }
+
+// ---------------------------------------------------------------------------
+// Windows that want attention
+// ---------------------------------------------------------------------------
+
+static Attention* FindAttention(HWND h) {
+    for (Attention& a : g_attention)
+        if (a.hwnd == h) return &a;
+    return nullptr;
+}
+
+// How Windows reports flashing: while a window blinks, "flash on" (HSHELL_FLASH)
+// and a plain redraw report (HSHELL_REDRAW) alternate, about twice a second. The
+// same redraw report is sent when a window changes its title or icon, so it
+// says nothing about the flashing having ended. A window therefore stays marked
+// from its first flash until it is activated or closed, the way its taskbar
+// button stayed lit. A program that stops its own flashing without being
+// activated stays marked too.
+
+// A window flashed. Remember it and put up a notice. Flashing repeats, so a
+// notice that notepop did not take (it was not running) is offered again.
+static void AttentionOn(HWND h) {
+    if (!IsTaskWindow(h) || h == GetForegroundWindow()) return;
+    Attention* a = FindAttention(h);
+    if (!a) {
+        g_attention.push_back({h, false});
+        a = &g_attention.back();
+        Log(L"attention on %p \"%s\"", h, WindowTitle(h).c_str());
+        SetTimer(g_wnd, kTimerAttention, 1000, nullptr);
+    }
+    if (!a->noticed) {
+        const std::wstring exe = FileName(ProgramPath(AppProcess(h)));
+        a->noticed = NotePopShow(g_wnd, (UINT64)(UINT_PTR)h, WindowTitle(h).c_str(), exe.c_str(), WindowIcon(h), 0);
+        if (a->noticed) Log(L"notice shown for %p", h);
+    }
+}
+
+static void AttentionOff(HWND h, const wchar_t* why) {
+    for (size_t i = 0; i < g_attention.size(); ++i) {
+        if (g_attention[i].hwnd != h) continue;
+        Log(L"attention off %p (%s)", h, why);
+        if (g_attention[i].noticed) NotePopRemove(g_wnd, (UINT64)(UINT_PTR)h);
+        g_attention.erase(g_attention.begin() + i);
+        if (g_attention.empty()) KillTimer(g_wnd, kTimerAttention);
+        return;
+    }
+}
+
+// Once a second while windows want attention: drop those that went away without
+// a report (hidden by their program, or gone).
+static void CheckAttention() {
+    for (int i = (int)g_attention.size() - 1; i >= 0; --i) {
+        const HWND h = g_attention[i].hwnd;
+        if (!IsWindow(h) || !IsWindowVisible(h)) AttentionOff(h, L"it is gone");
+    }
+}
+
 // Reads the open windows again. A window that was already listed keeps its
 // icon and program name; the selection stays on its window. Returns true when
 // anything the list shows has changed.
 static bool Refresh() {
     std::vector<HWND> found;
     EnumWindows(CollectProc, (LPARAM)&found);
+    ReadTaskExtras();
     const HWND selected = g_sel >= 0 && g_sel < (int)g_rows.size() ? g_rows[g_sel].hwnd : nullptr;
 
     bool changed = found.size() != g_rows.size();
@@ -232,8 +359,16 @@ static bool Refresh() {
         row.hwnd = found[i];
         row.title = WindowTitle(found[i]);
         row.minimized = IsIconic(found[i]) != FALSE;
+        row.attention = FindAttention(found[i]) != nullptr;
+        if (const TrayCoreTask* extras = TaskExtras(found[i])) {
+            row.progressState = extras->progressState;
+            row.progressValue = extras->progressValue;
+            row.overlay = (HICON)(LONG_PTR)(LONG)extras->overlay;
+        }
         if (i >= g_rows.size() || g_rows[i].hwnd != row.hwnd || g_rows[i].title != row.title ||
-            g_rows[i].minimized != row.minimized)
+            g_rows[i].minimized != row.minimized || g_rows[i].attention != row.attention ||
+            g_rows[i].progressState != row.progressState || g_rows[i].progressValue != row.progressValue ||
+            g_rows[i].overlay != row.overlay)
             changed = true;
         auto old = std::find_if(g_rows.begin(), g_rows.end(), [&](const Row& r) { return r.hwnd == row.hwnd; });
         if (old != g_rows.end()) {
@@ -308,7 +443,7 @@ static void Layout() {
     g_visible = std::min((int)g_rows.size(), maxRows);
     KeepSelectionVisible();
 
-    const int width = Margin() + Scale(8) + IconSize() + Scale(8) + g_titleWidth +
+    const int width = Margin() + IconLeft() + IconSize() + Scale(8) + g_titleWidth +
                       (g_exeWidth ? Scale(14) + g_exeWidth : 0) + Scale(8) + Margin();
     const int height = 2 * Margin() + std::max(1, g_visible) * rowHeight;
     SetWindowPos(g_wnd, HWND_TOPMOST, g_area.left + (areaWidth - width) / 2, g_area.top + (areaHeight - height) / 2, width,
@@ -341,20 +476,21 @@ static void LogSelection() {
         Log(L"selected row %d %p \"%s\"", g_sel, g_rows[g_sel].hwnd, g_rows[g_sel].title.c_str());
 }
 
-// Makes the list the foreground window so it receives key presses.
-static bool TakeKeyboard() {
-    if (GetForegroundWindow() == g_wnd) return true;
-    if (SetForegroundWindow(g_wnd) || GetForegroundWindow() == g_wnd) return true;
+// Makes a window the foreground window, also when this process was not the
+// one the user last worked in.
+static bool BringForward(HWND target) {
+    if (GetForegroundWindow() == target) return true;
+    if (SetForegroundWindow(target) || GetForegroundWindow() == target) return true;
 
     // We were asked from a process without foreground rights. Borrow them from
     // the thread that owns the foreground window.
     const HWND fg = GetForegroundWindow();
     const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
     if (fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE)) {
-        SetForegroundWindow(g_wnd);
+        SetForegroundWindow(target);
         AttachThreadInput(me, fgThread, FALSE);
     }
-    if (GetForegroundWindow() == g_wnd) return true;
+    if (GetForegroundWindow() == target) return true;
 
     // Last resort: input injected by this process counts as the user's own.
     INPUT in[2] = {};
@@ -362,9 +498,12 @@ static bool TakeKeyboard() {
     in[0].ki.wVk = in[1].ki.wVk = VK_MENU;
     in[1].ki.dwFlags = KEYEVENTF_KEYUP;
     SendInput(2, in, sizeof(INPUT));
-    SetForegroundWindow(g_wnd);
-    return GetForegroundWindow() == g_wnd;
+    SetForegroundWindow(target);
+    return GetForegroundWindow() == target;
 }
+
+// Makes the list the foreground window so it receives key presses.
+static bool TakeKeyboard() { return BringForward(g_wnd); }
 
 // Closes the list. With giveBack the keyboard returns to the window that had
 // it; without, it stays where it is now (a window the user switched to).
@@ -413,6 +552,11 @@ static void ShowList() {
     // The first row is normally the window in use. Start on the one used before
     // it, which is where a switch most often goes.
     g_sel = g_rows.size() > 1 && g_rows[0].hwnd == g_prev ? 1 : 0;
+    for (size_t i = 0; i < g_rows.size(); ++i) { // a window that wants attention comes before that
+        if (!g_rows[i].attention) continue;
+        g_sel = (int)i;
+        break;
+    }
     g_top = 0;
 
     g_shown = true;
@@ -430,8 +574,10 @@ static void ShowList() {
     Log(L"opened with %u windows, row %d selected, on monitor %ld,%ld-%ld,%ld, dpi %u, previous window %p",
         (UINT)g_rows.size(), g_sel, g_area.left, g_area.top, g_area.right, g_area.bottom, g_dpi, g_prev);
     for (size_t i = 0; i < g_rows.size(); ++i)
-        Log(L"  row %u %p pid %lu %s%s \"%s\"", (UINT)i, g_rows[i].hwnd, g_rows[i].pid, g_rows[i].path.c_str(),
-            g_rows[i].minimized ? L" (minimized)" : L"", g_rows[i].title.c_str());
+        Log(L"  row %u %p pid %lu %s%s%s%s%s \"%s\"", (UINT)i, g_rows[i].hwnd, g_rows[i].pid, g_rows[i].path.c_str(),
+            g_rows[i].minimized ? L" (minimized)" : L"", g_rows[i].attention ? L" (attention)" : L"",
+            g_rows[i].progressState ? L" (progress)" : L"", g_rows[i].overlay ? L" (overlay icon)" : L"",
+            g_rows[i].title.c_str());
     LogSelection();
 }
 
@@ -443,6 +589,18 @@ static void SwitchTo(int index) {
     const BOOL ok = SetForegroundWindow(target);
     if (!ok) Log(L"the window did not take the keyboard");
     HideList(false);
+}
+
+// The user chose our notice in notepop: go to the window it is about.
+static void GoToWindow(HWND target) {
+    if (!IsWindow(target)) {
+        AttentionOff(target, L"window is gone");
+        return;
+    }
+    if (g_shown) HideList(false);
+    if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+    const bool ok = BringForward(target);
+    Log(L"notice chosen: switch to %p \"%s\"%s", target, WindowTitle(target).c_str(), ok ? L"" : L" - it did not take the keyboard");
 }
 
 // Asks the window to close, the way its own close button does. A program that
@@ -579,6 +737,8 @@ static void Paint(HWND hwnd) {
     HBRUSH border = CreateSolidBrush(RGB(84, 84, 84));
     HBRUSH selected = CreateSolidBrush(RGB(68, 68, 68));
     HBRUSH accent = CreateSolidBrush(RGB(96, 165, 250));
+    HBRUSH attention = CreateSolidBrush(RGB(240, 150, 40));
+    HBRUSH track = CreateSolidBrush(RGB(74, 74, 74));
     FillRect(mem, &rc, back);
     FrameRect(mem, &rc, border);
 
@@ -594,18 +754,50 @@ static void Paint(HWND hwnd) {
             FillRect(mem, &r, selected);
             FrameRect(mem, &r, accent);
         }
-        if (row.hwnd == g_prev) { // the window that had the keyboard
-            const RECT mark = {r.left, r.top + Scale(5), r.left + Scale(3), r.bottom - Scale(5)};
-            FillRect(mem, &mark, accent);
+        if (row.attention || row.hwnd == g_prev) { // wants attention (orange), or had the keyboard (blue)
+            const RECT mark = {r.left + Scale(4), r.top + Scale(5), r.left + Scale(7), r.bottom - Scale(5)};
+            FillRect(mem, &mark, row.attention ? attention : accent);
         }
-        const int iconX = r.left + Scale(8);
-        DrawIconEx(mem, iconX, r.top + (r.bottom - r.top - size) / 2, row.icon ? row.icon : LoadIconW(nullptr, IDI_APPLICATION),
-                   size, size, 0, nullptr, DI_NORMAL);
+        const int iconX = r.left + IconLeft(), iconY = r.top + (r.bottom - r.top - size) / 2;
+        DrawIconEx(mem, iconX, iconY, row.icon ? row.icon : LoadIconW(nullptr, IDI_APPLICATION), size, size, 0, nullptr,
+                   DI_NORMAL);
+        if (row.overlay) { // the program's small icon, on the lower right corner of its icon
+            const int little = Scale(10);
+            DrawIconEx(mem, iconX + size - little + Scale(4), iconY + size - little + Scale(4), row.overlay, little, little, 0,
+                       nullptr, DI_NORMAL);
+        }
 
         RECT text = {iconX + size + Scale(8), r.top, 0, r.bottom};
         text.right = text.left + g_titleWidth;
-        SetTextColor(mem, row.minimized ? RGB(150, 150, 150) : RGB(236, 236, 236));
+        if (row.progressState) {
+            // A bar under the title: green while it runs, yellow paused, red on an
+            // error; blue and full when the program is busy without a percentage.
+            const COLORREF colour = row.progressState & TRAYCORE_PROGRESS_ERROR    ? RGB(232, 82, 82)
+                                    : row.progressState & TRAYCORE_PROGRESS_PAUSED ? RGB(230, 190, 60)
+                                    : ShowsPercent(row.progressState)              ? RGB(76, 194, 107)
+                                                                                   : RGB(96, 165, 250);
+            RECT bar = {text.left, r.bottom - Scale(4), text.right, r.bottom - Scale(2)};
+            FillRect(mem, &bar, track);
+            if (ShowsPercent(row.progressState))
+                bar.right = bar.left + MulDiv(bar.right - bar.left, (int)std::min<UINT>(row.progressValue, TRAYCORE_PROGRESS_FULL),
+                                              TRAYCORE_PROGRESS_FULL);
+            HBRUSH fill = CreateSolidBrush(colour);
+            FillRect(mem, &bar, fill);
+            DeleteObject(fill);
+            if (ShowsPercent(row.progressState)) { // the percentage, at the right end of the title's column
+                wchar_t percent[8];
+                swprintf_s(percent, L"%d%%", Percent(row.progressValue));
+                SIZE widest = {};
+                GetTextExtentPoint32W(mem, L"100%", 4, &widest);
+                RECT at = {text.right - widest.cx, r.top, text.right, r.bottom};
+                SetTextColor(mem, colour);
+                DrawTextW(mem, percent, -1, &at, textFlags | DT_RIGHT);
+                text.right = at.left - Scale(8);
+            }
+        }
+        SetTextColor(mem, row.attention ? RGB(240, 150, 40) : row.minimized ? RGB(150, 150, 150) : RGB(236, 236, 236));
         DrawTextW(mem, row.title.c_str(), (int)row.title.size(), &text, textFlags);
+        text.right = text.left + g_titleWidth;
         if (g_exeWidth && !row.exe.empty()) {
             text.left = text.right + Scale(14);
             text.right = text.left + g_exeWidth;
@@ -625,6 +817,8 @@ static void Paint(HWND hwnd) {
     DeleteObject(border);
     DeleteObject(selected);
     DeleteObject(accent);
+    DeleteObject(attention);
+    DeleteObject(track);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -632,6 +826,20 @@ static void Paint(HWND hwnd) {
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_msgShell && msg == g_msgShell) { // Windows reports what happens to top-level windows
+        const HWND about = (HWND)lp;
+        switch (wp) {
+        case HSHELL_FLASH: AttentionOn(about); break;
+        case HSHELL_WINDOWACTIVATED:
+        case HSHELL_RUDEAPPACTIVATED: AttentionOff(about, L"it was activated"); break;
+        case HSHELL_WINDOWDESTROYED: AttentionOff(about, L"it was closed"); break;
+        }
+        return 0;
+    }
+    if (g_msgChosen && msg == g_msgChosen) {
+        GoToWindow((HWND)wp);
+        return 0;
+    }
     switch (msg) {
     case WM_HOTKEY:
         if (wp == kHotkeyId) {
@@ -651,6 +859,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == kTimerRefresh && g_shown && Refresh()) Layout();
+        if (wp == kTimerAttention) CheckAttention();
         return 0;
     case WM_KEYDOWN:
         OnKeyDown(wp);
@@ -682,6 +891,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (g_hotRegistered) UnregisterHotKey(hwnd, kHotkeyId);
         g_hotRegistered = false;
+        DeregisterShellHookWindow(hwnd);
+        NotePopClear(hwnd);
         PostQuitMessage(0);
         return 0;
     }
@@ -723,18 +934,30 @@ static Options ParseCommandLine() {
 }
 
 // --list: one line per window the list would show, first row first:
-// window handle, open/minimized, process id, program path, window class, title.
+// window handle, open/minimized, process id, program path, window class, title,
+// progress ("-", or state and percentage), overlay icon ("-", or "overlay" and its text).
 static int WriteList(const std::wstring& path) {
     FILE* out = nullptr;
     if (_wfopen_s(&out, path.c_str(), L"w, ccs=UTF-8") != 0 || !out) return 1;
     std::vector<HWND> found;
     EnumWindows(CollectProc, (LPARAM)&found);
+    ReadTaskExtras();
     for (HWND h : found) {
         wchar_t cls[128] = L"";
         GetClassNameW(h, cls, ARRAYSIZE(cls));
         const DWORD pid = AppProcess(h);
-        fwprintf(out, L"%p\t%s\t%lu\t%s\t%s\t%s\n", h, IsIconic(h) ? L"minimized" : L"open", pid,
-                 ProgramPath(pid).c_str(), cls, WindowTitle(h).c_str());
+        wchar_t progress[48] = L"-", overlay[96] = L"-";
+        if (const TrayCoreTask* extras = TaskExtras(h)) {
+            const UINT state = extras->progressState;
+            if (state)
+                swprintf_s(progress, L"%s %d%%",
+                           state & TRAYCORE_PROGRESS_ERROR ? L"error" : state & TRAYCORE_PROGRESS_PAUSED ? L"paused"
+                           : state & TRAYCORE_PROGRESS_NORMAL ? L"normal" : L"busy",
+                           ShowsPercent(state) ? Percent(extras->progressValue) : 0);
+            if (extras->overlay) swprintf_s(overlay, L"overlay %.63s", extras->overlayText);
+        }
+        fwprintf(out, L"%p\t%s\t%lu\t%s\t%s\t%s\t%s\t%s\n", h, IsIconic(h) ? L"minimized" : L"open", pid,
+                 ProgramPath(pid).c_str(), cls, WindowTitle(h).c_str(), progress, overlay);
     }
     fclose(out);
     return 0;
@@ -770,8 +993,11 @@ static int Run(HINSTANCE inst, const Options& opt) {
         return 2;
     }
 
+    g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
+    g_msgShell = RegisterWindowMessageW(L"SHELLHOOK");
+    const BOOL hooked = RegisterShellHookWindow(g_wnd); // to hear about flashing windows
     ApplyHotkey(ReadHotkeySetting());
-    Log(L"started window=%p", g_wnd);
+    Log(L"started window=%p, window reports %s", g_wnd, hooked ? L"on" : L"not available");
     if (g_hotVk && !g_hotRegistered) {
         const std::wstring text = L"The hotkey " + g_hotText +
                                   L" is in use by another program, so it does not open the window list.\n\n"

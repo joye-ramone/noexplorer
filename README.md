@@ -12,6 +12,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 |---|---|---|---|---|
 | Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [tray](tray) | Works, see below |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
+| Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
 
 Each part has its own folder with its own sources and `build.bat`. Commands in
 this file are run from the repository's top folder.
@@ -21,7 +22,10 @@ program per feature keeps each one small, clear, and replaceable without
 touching the others. They may become one program later, once it is known which
 features are worth keeping.
 
-The tray part is described first, the task list [at the end](#tasks-taskpop).
+The tray part is described first, then the [task list](#tasks-taskpop), the
+[notices](#notices-notepop), and what was found about the taskbar's
+[button extras](#taskbar-button-extras-what-was-found) (progress, overlay
+icons, badges).
 
 # Tray: traycore + trayhost
 
@@ -238,6 +242,21 @@ The mouse works too. Right-click the grip (the dotted strip above the list)
 for the list's own menu: keyboard mode, the view, "Show only on the hotkey",
 "Reload icons", "Not usable", Exit.
 
+### Icons that changed
+
+A program that wants you often changes its tray icon (a red dot, another
+colour). With the list closed nobody sees that, so `trayhost` marks an icon
+whose picture changed while the list was closed: an orange dot and an orange
+title in the list, and the list opens with that icon selected. If
+[notepop](#notices-notepop) is running, the icon also appears as a small
+notice in the corner of the screen; choosing the notice opens the list.
+Opening the list and closing it again clears all marks.
+
+Programs send the same picture again and again, so the pixels are compared,
+not the update itself. A program whose icon changes all the time (a meter, an
+animation) can be left out with `quiet=` in the ini, and `changed=0` turns the
+marks off.
+
 ### Options
 
 ```
@@ -266,11 +285,16 @@ view=list
 popup=1
 [keys]
 hotkey=Win+Shift+B
+[marks]
+changed=1
+quiet=meter.exe,other.exe
 ```
 
 `right` / `bottom` are the position used when the list is always visible,
-`view` is `list` or `bar`, and `popup=1` means "show only on the hotkey". Do
-not put comments after a value: they would be read as part of it.
+`view` is `list` or `bar`, and `popup=1` means "show only on the hotkey".
+`[marks]` is optional: `changed=0` turns off the marks for changed icons, and
+`quiet` lists programs whose icons are never marked. Do not put comments after
+a value: they would be read as part of it.
 
 ## Using traycore from another program
 
@@ -309,6 +333,23 @@ if (TrayCoreProgramPath(icon.pid, path, MAX_PATH)) { /* path of the .exe */ }
   working in. Without it the icon's menu opens but does not get the keyboard.
 - The full path is looked up from the process id when asked; it is not stored
   in the records, so the recorder and its data did not have to change for it.
+
+### Progress and overlay icons
+
+A second block of shared memory holds what programs put on their taskbar
+buttons, one record per window:
+
+```cpp
+HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, TRAYCORE_TASKS_MAPPING_NAME);
+const TrayCoreTasks* shared = (const TrayCoreTasks*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+TrayCoreTasks copy;
+if (TrayCoreReadTasks(shared, &copy)) {
+    // copy.tasks[i] where used != 0: hwnd, pid, progressState, progressValue, overlay, overlayText
+}
+```
+
+See [button extras](#taskbar-button-extras-what-was-found) for where this
+comes from.
 
 ## Test
 
@@ -350,6 +391,10 @@ Not checked yet:
   layout of the `WM_COPYDATA` message. Both have been stable for many Windows
   versions, but nothing guarantees it.
 - The clock, network, volume and battery icons are not covered.
+- Progress bars and overlay icons are recorded and passed on to Explorer; the
+  taskbar's other button features (thumbnail buttons, thumbnail clipping) are
+  passed on unread and are not checked. See
+  [button extras](#taskbar-button-extras-what-was-found).
 - Balloon notifications are not shown by the list. They are forwarded to
   Explorer, which shows them or not as it normally would.
 - At most 128 icons.
@@ -441,6 +486,22 @@ by hand, or add your own shortcut. To end it:
 A click on a row switches to that window. A minimized window has a grey title.
 A blue mark shows the window that had the keyboard when the list opened.
 
+**Progress and overlay icons.** What a program puts on its taskbar button is
+shown in its row: a thin bar under the title with the percentage (green while
+it runs, yellow paused, red on an error, blue and full when the program is busy
+without a percentage), and the program's small overlay icon on the corner of
+the row's icon. This comes from `traycore`'s records, so it needs
+`traycore.exe` running; without it the rows just do not have it. The list
+re-reads the records while it is open.
+
+**Windows that want attention.** A window that flashes (what made its taskbar
+button blink) is remembered from its first flash until it is activated or
+closed. Its row has an orange mark and an orange title, and the list opens
+with that row selected. If [notepop](#notices-notepop) is running, the window
+also appears as a notice in the corner of the screen; choosing the notice
+switches to the window. A program that stops its own flashing without being
+activated stays marked: Windows gives no reliable sign of that.
+
 ```
 taskpop.exe [--log FILE] [--hotkey COMBO]
 taskpop.exe                 while it is running: open the list
@@ -455,7 +516,8 @@ taskpop.exe --list FILE     write the windows the list would show to FILE
   selected, switched to or closed.
 - `--list FILE` is for finding out why a window is or is not in the list. Each
   line has the window handle, open or minimized, the process id, the full path
-  of the program, the window class and the title.
+  of the program, the window class, the title, the progress (`-`, or for
+  example `normal 50%`) and the overlay icon (`-`, or `overlay` and its text).
 
 ## The program behind a window or an icon
 
@@ -477,7 +539,9 @@ again).
 Checked on this machine with a script that opens two test windows of its own:
 the list's content, opening centred on the active monitor, switching, the
 previous-window shortcut, Esc, restoring a minimized window, closing a window
-with Delete, and the hotkey. There is no test program in the repository yet.
+with Delete, and the hotkey. A second script with a flashing test window
+checked the attention mark, the notice, choosing the notice, and that a title
+change does not clear the mark. There is no test program in the repository yet.
 
 Not checked, or missing:
 
@@ -490,3 +554,130 @@ Not checked, or missing:
 - Nothing more than switch and close yet: no typing to filter, no grouping by
   program, no minimize or move, no starting of programs.
 - The program has no menu; it ends only with `--exit`.
+
+# Notices: notepop
+
+`notepop.exe` shows small notices in a corner of the screen: "something wants
+you". It replaces what the taskbar did with a blinking button, for the time the
+lists are closed. It only displays. The program that sends a notice decides
+when to show it, when to take it away, and what happens when it is chosen.
+
+- A notice appears as a card (icon, title, text) on an orange-brown background
+  for six seconds, then shrinks to its icon with an orange line under it.
+  Nothing blinks.
+- The icon stays until the sender takes the notice away, the sender ends, or
+  the notice is dismissed with a right-click.
+- A click on a notice, or the hotkey (Win+Shift+G, the newest notice), tells
+  the sender, which then does what the notice is about.
+- notepop never takes the keyboard, and is hidden while there are no notices.
+
+Who sends notices today: `taskpop` for a flashing window (a card), `trayhost`
+for a tray icon that changed its picture (icon only). Both work without
+notepop; the marks in their lists do not depend on it.
+
+```powershell
+cmd /c ".\notepop\build.bat"
+```
+
+```
+notepop.exe [--log FILE] [--hotkey COMBO]
+notepop.exe --show TITLE [TEXT]   show a notice from the command line
+notepop.exe --exit                close the running instance
+```
+
+`notepop.ini` next to the program keeps the hotkey and the corner:
+
+```ini
+[keys]
+hotkey=Win+Shift+G
+[place]
+corner=bottom-right
+```
+
+`corner` is `bottom-right`, `bottom-left`, `top-right` or `top-left`, on the
+primary monitor.
+
+## Sending a notice from another program
+
+Include [notepop.h](notepop/notepop.h); it needs nothing else.
+
+```cpp
+#include "notepop.h"
+
+NotePopShow(myWindow, key, L"Title", L"Second line", icon, 0);   // or NOTEPOP_QUIET: icon only
+NotePopRemove(myWindow, key);                                    // the matter is settled
+NotePopClear(myWindow);                                          // all of mine
+
+UINT chosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
+// myWindow receives "chosen" with wParam = key when the user picks the notice
+```
+
+`key` is the sender's own number for the notice; showing the same key again
+updates it. `NotePopShow` returns false when notepop is not running. Nothing is
+queued.
+
+Checked with a script: a notice from the command line, the corner, the card
+shrinking to an icon, right-click, and the notices of `taskpop` and `trayhost`.
+Not checked: several notices at once, the hotkey, other corners, mixed DPI.
+
+# Taskbar button extras: what was found
+
+Programs put a progress bar or a small overlay icon on their taskbar button
+through `ITaskbarList3`. Measured on this machine (Windows 11 build 26300):
+
+1. The program's side finds the first window of class `Shell_TrayWnd` and reads
+   its window property `TaskbandHWND`. That is the window the calls go to.
+2. The calls arrive there as plain window messages, with the program's window
+   in wParam:
+
+| Message | Meaning | How | lParam |
+|---|---|---|---|
+| `WM_USER+64` (0x440) | Progress value | posted | 0 to 65535 (30 of 100 arrives as 0x4CCC) |
+| `WM_USER+65` (0x441) | Progress state | posted | `TBPF_*` flags (0 none, 1 busy, 2 normal, 4 error, 8 paused) |
+| `WM_USER+79` (0x44F) | Overlay icon | sent | icon handle, 0 to remove. It is the sender's: copy it during the call |
+| `WM_USER+85` (0x455) | Overlay description | sent, after the icon | shared text |
+| `WM_USER+80` (0x450) | Thumbnail tooltip | sent | shared text |
+
+"Shared text" is a block the sender makes for the receiving process
+(`SHAllocShared`), read with `SHLockShared`, and freed by the sender after the
+call. These numbers are private to Windows and were only read off this build.
+
+## What traycore does with it
+
+`traycore`'s window is the first `Shell_TrayWnd`, so the calls come to it. (An
+earlier version did not set the property: then the calls failed in the program
+and Explorer's taskbar showed no progress or overlay icons.)
+
+- It names a window of its own in `TaskbandHWND`, records progress and the
+  overlay icon per window in a second block of shared memory
+  (`TrayCoreTasks` in [traycore.h](tray/traycore.h)), and passes every call on
+  to the window Explorer's taskbar names. A shared text gets a handle of
+  Explorer's own for the length of the call.
+- `taskpop` reads the records and shows them in its rows.
+- Calls it does not know (thumbnail buttons and the like) are passed on as
+  they came. If they carry shared memory, Explorer cannot read it; with
+  `--log` traycore writes down each such message, to learn what else arrives.
+
+No code inside Explorer is involved.
+
+Checked with a test program that sets progress, states, an overlay icon and a
+tooltip on its own window: every call succeeds, `taskpop --list` and the open
+list show the values, and Explorer's own taskbar button shows the overlay icon
+and the progress line.
+
+Limits:
+
+- A program that looked up the taskbar before `traycore` started talks to
+  Explorer directly; its progress is not recorded until it is started again.
+  The same holds the other way round after `traycore` ends.
+- At most 64 windows with extras at a time.
+- There is no change notice for these records; a program that shows them
+  compares the sequence number while it is on screen.
+
+## What is still inside Explorer only
+
+- Flashing needs nothing from Explorer (`taskpop` hears it itself).
+- Badge counts of store apps (the number on Mail's button) exist only inside
+  Explorer's taskbar buttons. Reading them needs code inside Explorer, for
+  example a [Windhawk](https://windhawk.net) mod, and a taskbar that still
+  builds its buttons while hidden. Not built.

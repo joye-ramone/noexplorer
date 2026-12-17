@@ -64,6 +64,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <share.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -74,6 +75,7 @@
 #include <string>
 #include <vector>
 #include "traycore.h"
+#include "../notepop/notepop.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -112,6 +114,8 @@ struct TrayIcon { // one of traycore's records, plus where this program draws it
     RECT rc = {};     // clickable area in bar client coordinates (the whole row in list view); empty while hidden
     RECT iconRc = {}; // the icon's own cell inside rc
     int titlePx = 0;  // width of the title text in list view, before it is cut to fit
+    UINT64 look = 0;      // what the picture looks like (a number made from its pixels), 0 = not known
+    bool changed = false; // the picture changed while the list was closed, and the list was not opened since
 
     // An icon is listed only when it can be used. Without a callback message there
     // is no way to tell its program about a click: that is the case for icons that
@@ -161,6 +165,9 @@ static HFONT g_font;            // text font of the list view, made for g_dpi
 static int g_titleWidth, g_exeWidth; // column widths of the list view
 static FILE* g_log;
 static std::wstring g_iniPath;
+static bool g_markChanges = true;         // setting: mark icons that changed their picture while the list was closed
+static std::vector<std::wstring> g_quiet; // setting: programs whose icons are never marked (lower case file names)
+static UINT g_msgChosen;                  // notepop: the user chose one of our notices
 
 static void Log(const wchar_t* fmt, ...) {
     if (!g_log) return;
@@ -500,6 +507,89 @@ static LRESULT SendCore(UINT msg, WPARAM wp, LPARAM lp) {
     return (LRESULT)res;
 }
 
+// ---------------------------------------------------------------------------
+// Icons that changed their picture
+// ---------------------------------------------------------------------------
+//
+// A program that wants the user changes its tray icon (a red dot, another
+// colour). With the list closed nobody sees that, so the icon is marked: an
+// orange dot in the list, and a small notice through notepop.exe when that is
+// running. Opening the list and closing it again clears all marks.
+// Programs resend the same picture all the time, so the pixels are compared.
+
+// A number made from the icon's pixels, drawn at 16 x 16. 0 when it cannot be drawn.
+static UINT64 IconLook(HICON icon) {
+    enum { kSide = 16 };
+    if (!icon) return 0;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = kSide;
+    bi.bmiHeader.biHeight = -kSide;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return 0;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    UINT64 look = 0;
+    if (bmp && bits) {
+        memset(bits, 0, kSide * kSide * 4);
+        HGDIOBJ old = SelectObject(dc, bmp);
+        if (DrawIconEx(dc, 0, 0, icon, kSide, kSide, 0, nullptr, DI_NORMAL)) {
+            GdiFlush();
+            look = 14695981039346656037ull; // FNV-1a
+            const BYTE* p = (const BYTE*)bits;
+            for (int i = 0; i < kSide * kSide * 4; ++i) look = (look ^ p[i]) * 1099511628211ull;
+            if (!look) look = 1;
+        }
+        SelectObject(dc, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(dc);
+    return look;
+}
+
+static UINT64 IconKey(const TrayIcon& ic) { return ((UINT64)ic.slot << 32) | ic.generation; } // names the icon in a notice
+
+static bool IsQuietProgram(const std::wstring& exe) {
+    std::wstring lower = exe;
+    for (wchar_t& c : lower) c = (wchar_t)towlower(c);
+    return std::find(g_quiet.begin(), g_quiet.end(), lower) != g_quiet.end();
+}
+
+// Settings: [marks] changed=0 turns the marks off; quiet=a.exe,b.exe names
+// programs whose icons change all the time and are not worth a mark.
+static void ReadMarkSettings() {
+    g_markChanges = GetPrivateProfileIntW(L"marks", L"changed", 1, g_iniPath.c_str()) != 0;
+    wchar_t buf[1024];
+    GetPrivateProfileStringW(L"marks", L"quiet", L"", buf, ARRAYSIZE(buf), g_iniPath.c_str());
+    g_quiet.clear();
+    std::wstring name;
+    for (const wchar_t* p = buf;; ++p) {
+        if (*p && *p != L',' && *p != L';') {
+            if (!iswspace(*p) || !name.empty()) name += (wchar_t)towlower(*p);
+            continue;
+        }
+        while (!name.empty() && iswspace(name.back())) name.pop_back();
+        if (!name.empty()) g_quiet.push_back(name);
+        name.clear();
+        if (!*p) break;
+    }
+}
+
+// The list was opened and closed: the user has seen every mark.
+static void ClearMarks() {
+    bool any = false;
+    for (TrayIcon& ic : g_icons) {
+        any = any || ic.changed;
+        ic.changed = false;
+    }
+    if (!any) return;
+    NotePopClear(g_bar);
+    Log(L"marks cleared");
+}
+
 // Rebuilds g_icons from traycore's records. Programs update their icon or tooltip
 // all the time; only a change in which icons exist or are shown needs a new
 // layout (rebuilding it for every update would also dismiss the tooltip the user
@@ -532,6 +622,32 @@ static void SyncIcons() {
             }
             std::sort(next.begin(), next.end(), [](const TrayIcon& a, const TrayIcon& b) { return a.order < b.order; });
         }
+    }
+
+    // What each icon looks like now, against what it looked like before.
+    for (TrayIcon& ic : next) {
+        const TrayIcon* was = nullptr;
+        for (const TrayIcon& old : g_icons)
+            if (old.slot == ic.slot && old.generation == ic.generation) was = &old;
+        if (was) {
+            ic.look = was->look;
+            ic.changed = was->changed;
+        }
+        if (!ic.shown()) continue;
+        const UINT64 look = IconLook(ic.icon);
+        if (!look) continue;
+        const bool differs = was && was->look && look != was->look;
+        ic.look = look;
+        if (!differs || !g_markChanges || BarVisible() || IsQuietProgram(ic.exe)) continue;
+        if (!ic.changed) Log(L"mark: slot %u \"%s\" (%s) changed its picture", ic.slot, RowTitle(ic).c_str(), ic.exe.c_str());
+        ic.changed = true;
+        NotePopShow(g_bar, IconKey(ic), RowTitle(ic).c_str(), ic.exe.c_str(), ic.icon, NOTEPOP_QUIET); // also updates the picture
+    }
+    for (const TrayIcon& old : g_icons) { // a marked icon that is gone takes its notice along
+        if (!old.changed) continue;
+        bool still = false;
+        for (const TrayIcon& ic : next) still = still || (ic.slot == old.slot && ic.generation == old.generation);
+        if (!still) NotePopRemove(g_bar, IconKey(old));
     }
 
     bool same = next.size() == g_icons.size(), textChanged = false;
@@ -729,8 +845,16 @@ static void EnterKeyMode() {
     }
     SetFocus(g_bar);
     g_keyMode = true;
+    if (opened) { // an icon that changed its picture comes first
+        for (size_t i = 0; i < g_icons.size(); ++i) {
+            if (!g_icons[i].shown() || !g_icons[i].changed) continue;
+            g_sel = (int)i;
+            break;
+        }
+    }
     if (!SelectionValid()) g_sel = FirstVisible();
-    Log(L"keyboard mode on, selection=%d, previous foreground=%p", g_sel, g_prevForeground);
+    Log(L"keyboard mode on, selection=%d%s, previous foreground=%p", g_sel,
+        SelectionValid() && g_icons[g_sel].changed ? L" (marked)" : L"", g_prevForeground);
     InvalidateRect(g_bar, nullptr, FALSE);
     UpdateKeyTip();
 }
@@ -805,6 +929,7 @@ static void HidePopup() {
     }
     g_shown = false;
     g_popupTopSet = false;
+    ClearMarks();
     POINT now;
     GetCursorPos(&now);
     SetHover(-1, now);
@@ -1071,6 +1196,7 @@ static void Paint(HWND hwnd) {
     HBRUSH border = CreateSolidBrush(RGB(84, 84, 84));
     HBRUSH hover = CreateSolidBrush(RGB(68, 68, 68));
     HBRUSH accent = CreateSolidBrush(RGB(96, 165, 250));
+    HBRUSH changed = CreateSolidBrush(RGB(240, 150, 40));
     FillRect(mem, &rc, back);
     FrameRect(mem, &rc, border);
 
@@ -1106,12 +1232,20 @@ static void Paint(HWND hwnd) {
         DrawIconEx(mem, ic.iconRc.left + (ic.iconRc.right - ic.iconRc.left - size) / 2,
                    ic.iconRc.top + (ic.iconRc.bottom - ic.iconRc.top - size) / 2, icon, size, size, 0, nullptr,
                    DI_NORMAL);
+        if (ic.changed) { // orange dot in the corner of the icon's cell: the picture changed while the list was closed
+            const int d = Scale(6);
+            HGDIOBJ oldBrush = SelectObject(mem, changed), oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
+            Ellipse(mem, ic.iconRc.right - d - Scale(1), ic.iconRc.top + Scale(2), ic.iconRc.right - Scale(1) + 1,
+                    ic.iconRc.top + Scale(2) + d + 1);
+            SelectObject(mem, oldBrush);
+            SelectObject(mem, oldPen);
+        }
         if (!g_listView) continue;
 
         RECT text = {ic.iconRc.right + Scale(4), ic.rc.top, 0, ic.rc.bottom};
         text.right = text.left + g_titleWidth;
         const std::wstring title = RowTitle(ic), exe = RowExe(ic);
-        SetTextColor(mem, RGB(236, 236, 236));
+        SetTextColor(mem, ic.changed ? RGB(240, 150, 40) : RGB(236, 236, 236));
         DrawTextW(mem, title.c_str(), (int)title.size(), &text, textFlags);
         if (g_exeWidth && !exe.empty()) {
             text.left = text.right + Scale(14);
@@ -1132,6 +1266,7 @@ static void Paint(HWND hwnd) {
     DeleteObject(border);
     DeleteObject(hover);
     DeleteObject(accent);
+    DeleteObject(changed);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -1217,6 +1352,13 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_msgCoreChanged && msg == g_msgCoreChanged) {
         // traycore changed its records. Notices can pile up; one read covers them all.
         if (g_shared && g_shared->sequence != g_lastSeq) SyncIcons();
+        return 0;
+    }
+    if (g_msgChosen && msg == g_msgChosen) {
+        // The user chose our notice in notepop: open the list. It opens with a
+        // marked icon selected; closing it clears the marks and the notices.
+        Log(L"notice chosen (key %llX)", (UINT64)wp);
+        if (PopupMode() && !g_shown) EnterKeyMode();
         return 0;
     }
     switch (msg) {
@@ -1470,6 +1612,7 @@ static Options ParseCommandLine() {
 static int RunHost(HINSTANCE inst, const Options& opt) {
     auto cleanup = [&] {
         if (g_bar) SendCore(TC_SUBSCRIBE, (WPARAM)g_bar, 0); // traycore also forgets where the icons were drawn
+        if (g_bar) NotePopClear(g_bar);
         if (g_bar && IsWindow(g_bar)) DestroyWindow(g_bar);
         g_bar = nullptr;
         g_icons.clear(); // the icon handles belong to traycore
@@ -1485,7 +1628,7 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
         g_log = nullptr;
     };
 
-    if (!opt.logPath.empty()) _wfopen_s(&g_log, opt.logPath.c_str(), L"w, ccs=UTF-8");
+    if (!opt.logPath.empty()) g_log = _wfsopen(opt.logPath.c_str(), L"w, ccs=UTF-8", _SH_DENYWR); // readable while we run
 
     const int stored = (int)GetPrivateProfileIntW(L"bar", L"right", INT_MIN, g_iniPath.c_str());
     if (stored != INT_MIN) {
@@ -1506,6 +1649,8 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
     g_msgCoreChanged = RegisterWindowMessageW(TRAYCORE_CHANGED_MSG);
+    g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
+    ReadMarkSettings();
 
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.hInstance = inst;

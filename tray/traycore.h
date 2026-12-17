@@ -48,6 +48,23 @@
 //   The process is the one that registered the icon. Some programs do that from
 //   a helper process, which is then not the one that owns their main window.
 //
+// TASKBAR BUTTON EXTRAS: PROGRESS AND OVERLAY ICON
+//   Programs put a progress bar or a small overlay icon on their taskbar button
+//   (ITaskbarList3). traycore receives those calls too, passes them on to
+//   Explorer, and keeps one record per window in a second block of shared
+//   memory, laid out as TrayCoreTasks:
+//
+//       HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, TRAYCORE_TASKS_MAPPING_NAME);
+//       const TrayCoreTasks* shared = (const TrayCoreTasks*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+//       TrayCoreTasks copy;
+//       if (TrayCoreReadTasks(shared, &copy)) { /* use copy.tasks[] where used != 0 */ }
+//
+//   A record exists while its window has a progress state or an overlay icon.
+//   "hwnd" is the window the program named, usually its main window. "overlay"
+//   is an icon handle owned by traycore, like "hicon": draw it, never destroy it.
+//   There is no change notice for this block (progress changes many times a
+//   second): compare "sequence" while you display it.
+//
 // The remaining commands are for a program that displays the icons itself.
 
 #pragma once
@@ -91,6 +108,38 @@ struct TrayCoreData {
     UINT32 corePid;
     UINT32 reserved;
     TrayCoreIcon icons[TRAYCORE_SLOTS];
+};
+
+#define TRAYCORE_TASKS_MAPPING_NAME L"Local\\TrayCore.Tasks.1" // name of the second block of shared memory
+#define TRAYCORE_TASKS_MAGIC 0x4B535443u                       // "CTSK"
+#define TRAYCORE_TASK_SLOTS  64u
+
+// TrayCoreTask::progressState: the TBPF_* values of ITaskbarList3::SetProgressState
+#define TRAYCORE_PROGRESS_NONE          0u
+#define TRAYCORE_PROGRESS_INDETERMINATE 1u // busy, no percentage
+#define TRAYCORE_PROGRESS_NORMAL        2u
+#define TRAYCORE_PROGRESS_ERROR         4u
+#define TRAYCORE_PROGRESS_PAUSED        8u
+#define TRAYCORE_PROGRESS_FULL          65535u // progressValue of 100 %
+
+struct TrayCoreTask {
+    UINT32 used;           // 0: the slot is free and the other fields mean nothing
+    UINT32 hwnd;           // the window the program named
+    UINT32 pid;            // process that owns hwnd
+    UINT32 progressState;  // TRAYCORE_PROGRESS_*
+    UINT32 progressValue;  // 0 .. TRAYCORE_PROGRESS_FULL; means nothing without a state that shows a percentage
+    UINT32 overlay;        // overlay icon handle owned by traycore, 0 if none
+    WCHAR overlayText[64]; // what the overlay icon means, in the program's words; often ""
+};
+
+struct TrayCoreTasks {
+    UINT32 magic;      // TRAYCORE_TASKS_MAGIC
+    UINT32 version;    // TRAYCORE_VERSION
+    UINT32 size;       // sizeof(TrayCoreTasks)
+    UINT32 slotCount;  // TRAYCORE_TASK_SLOTS
+    volatile LONG sequence; // odd while traycore is writing; changes with every update
+    UINT32 reserved[3];
+    TrayCoreTask tasks[TRAYCORE_TASK_SLOTS];
 };
 
 // Commands: messages for traycore's command window. Each returns 1 when done, 0
@@ -157,6 +206,26 @@ inline bool TrayCoreRead(const TrayCoreData* shared, TrayCoreData* copy) {
         const LONG before = shared->sequence;
         if (!(before & 1)) {
             memcpy(copy, shared, sizeof(TrayCoreData));
+            MemoryBarrier();
+            if (shared->sequence == before) {
+                copy->sequence = before;
+                return true;
+            }
+        }
+        Sleep(0);
+    }
+    return false;
+}
+
+// The same for the taskbar button extras.
+inline bool TrayCoreReadTasks(const TrayCoreTasks* shared, TrayCoreTasks* copy) {
+    if (!shared || shared->magic != TRAYCORE_TASKS_MAGIC || shared->version != TRAYCORE_VERSION ||
+        shared->size != sizeof(TrayCoreTasks))
+        return false;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        const LONG before = shared->sequence;
+        if (!(before & 1)) {
+            memcpy(copy, shared, sizeof(TrayCoreTasks));
             MemoryBarrier();
             if (shared->sequence == before) {
                 copy->sequence = before;

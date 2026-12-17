@@ -7,6 +7,10 @@
 //   that gets found, records every icon in shared memory, and forwards each
 //   message to the real Explorer taskbar so Explorer stays in sync.
 //
+//   Programs reach the taskbar's buttons the same way (ITaskbarList3: progress
+//   bars, overlay icons). Those calls are recorded and passed on too; see
+//   "Taskbar button extras" below.
+//
 //   It shows nothing and has no settings. It is meant to start at logon and run
 //   until logoff, so that the records are complete; programs that display the
 //   icons (trayhost.exe) can come and go.
@@ -22,6 +26,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -31,6 +36,7 @@
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shlwapi.lib")
 
 // ---------------------------------------------------------------------------
 // Wire format of the WM_COPYDATA payloads sent by shell32. Handles are always
@@ -75,6 +81,8 @@ struct WireIconIdentifier { // COPYDATASTRUCT::dwData == 3 (Shell_NotifyIconGetR
 static const DWORD kTraySignature = 0x34753423;
 static const wchar_t kSpyClass[] = L"Shell_TrayWnd";
 static const wchar_t kNotifyClass[] = L"TrayNotifyWnd";
+static const wchar_t kBandClass[] = L"TrayCoreBand";
+static const wchar_t kBandProp[] = L"TaskbandHWND"; // window property of the taskbar: where ITaskbarList3 sends its calls
 enum { kTimerHousekeeping = 1, kTimerRebroadcast = 2 };
 
 // ---------------------------------------------------------------------------
@@ -87,8 +95,10 @@ struct Display { // where a display program draws an icon (TC_SETRECT)
 };
 
 static HWND g_spy, g_cmd;         // the fake taskbar, and the window that takes the TC_* commands
-static HANDLE g_mapping;
+static HWND g_band;               // the window our taskbar names for the taskbar button calls
+static HANDLE g_mapping, g_tasksMapping;
 static TrayCoreData* g_data;      // the shared records; this program is the only writer
+static TrayCoreTasks* g_tasks;    // the shared taskbar button extras; same rule
 static Display g_display[TRAYCORE_SLOTS];
 static SIZE g_displaySize;        // TC_SETSIZE
 static std::vector<HWND> g_subscribers;
@@ -407,6 +417,153 @@ static bool ForwardToRealTray(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Taskbar button extras: progress and overlay icons
+// ---------------------------------------------------------------------------
+//
+// ITaskbarList3 in a program finds the taskbar the way Shell_NotifyIcon does,
+// reads the window property "TaskbandHWND" from it, and sends its calls to the
+// window named there, as private messages. Our taskbar window names g_band.
+// Each message is recorded (the ones we know) and passed on to the window that
+// Explorer's taskbar names, so Explorer's own buttons stay in step.
+//
+// The message numbers are private to Windows; these were read off Windows 11
+// build 26300. Text travels as a block of shared memory that the sender makes
+// for the receiving process (SHAllocShared) and frees after the call.
+static const UINT kBandProgressValue = WM_USER + 64; // posted. lParam = 0 .. 65535
+static const UINT kBandProgressState = WM_USER + 65; // posted. lParam = TBPF_*
+static const UINT kBandOverlayIcon = WM_USER + 79;   // sent. lParam = icon, the sender's own: copy it during the call
+static const UINT kBandThumbTooltip = WM_USER + 80;  // sent. lParam = shared text (not recorded)
+static const UINT kBandOverlayText = WM_USER + 85;   // sent, after the icon. lParam = shared text
+// In all of them wParam is the program's window.
+
+static void BeginTaskWrite() { InterlockedIncrement(&g_tasks->sequence); }
+static void EndTaskWrite() { InterlockedIncrement(&g_tasks->sequence); }
+
+static void FreeTask(TrayCoreTask* task) {
+    if (task->overlay) DestroyIcon(IconFromWire(task->overlay));
+    *task = {};
+}
+
+static void ReadSharedText(LPARAM block, WCHAR* to, int capacity) {
+    to[0] = 0;
+    if (!block) return;
+    if (void* text = SHLockShared((HANDLE)block, GetCurrentProcessId())) {
+        lstrcpynW(to, (const WCHAR*)text, capacity);
+        SHUnlockShared(text);
+    }
+}
+
+// Records one of the known calls. A record lives while its window has a
+// progress state or an overlay icon.
+static void RecordTaskCall(UINT msg, HWND hwnd, LPARAM lp) {
+    const UINT32 wire = (UINT32)(ULONG_PTR)hwnd;
+    TrayCoreTask* task = nullptr;
+    TrayCoreTask* unused = nullptr;
+    for (TrayCoreTask& t : g_tasks->tasks) {
+        if (t.used && t.hwnd == wire) task = &t;
+        else if (!t.used && !unused) unused = &t;
+    }
+    const bool gives = msg == kBandProgressValue || (lp != 0 && (msg == kBandProgressState || msg == kBandOverlayIcon));
+    if (!task && (!gives || !IsWindow(hwnd))) return; // nothing recorded, and nothing to record
+    if (!task && !unused) {
+        Log(L"task extras: no free record for window %p", hwnd);
+        return;
+    }
+
+    // Everything slow happens before the records are opened for writing.
+    HICON icon = nullptr;
+    WCHAR text[ARRAYSIZE(task->overlayText)] = L"";
+    if (msg == kBandOverlayIcon && lp) icon = CopyIcon((HICON)lp);
+    if (msg == kBandOverlayText) ReadSharedText(lp, text, ARRAYSIZE(text));
+
+    BeginTaskWrite();
+    if (!task) {
+        task = unused;
+        *task = {};
+        task->used = 1;
+        task->hwnd = wire;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        task->pid = pid;
+    }
+    if (msg == kBandProgressState) {
+        if (task->progressState != (UINT32)lp) Log(L"task extras: window %p progress state %u", hwnd, (UINT)lp);
+        task->progressState = (UINT32)lp;
+        if (!lp) task->progressValue = 0;
+    } else if (msg == kBandProgressValue) {
+        task->progressValue = (UINT32)std::min<LPARAM>(std::max<LPARAM>(lp, 0), TRAYCORE_PROGRESS_FULL);
+        // As on the taskbar: a value shows as normal progress unless the program said paused or error.
+        if (task->progressState == TRAYCORE_PROGRESS_NONE || task->progressState == TRAYCORE_PROGRESS_INDETERMINATE) {
+            task->progressState = TRAYCORE_PROGRESS_NORMAL;
+            Log(L"task extras: window %p progress started", hwnd);
+        }
+    } else if (msg == kBandOverlayIcon) {
+        if (task->overlay) DestroyIcon(IconFromWire(task->overlay));
+        task->overlay = (UINT32)(ULONG_PTR)icon;
+        task->overlayText[0] = 0;
+        Log(L"task extras: window %p overlay icon %s", hwnd, icon ? L"set" : L"removed");
+    } else if (msg == kBandOverlayText && task->overlay) {
+        CopyBounded(task->overlayText, text);
+    }
+    if (!task->progressState && !task->overlay) FreeTask(task);
+    EndTaskWrite();
+}
+
+// A program that ends takes its window along, and leaves a record behind.
+static void PruneDeadTasks() {
+    bool writing = false;
+    for (TrayCoreTask& task : g_tasks->tasks) {
+        if (!task.used || IsWindow(HandleFromWire(task.hwnd))) continue;
+        if (!writing) BeginTaskWrite();
+        writing = true;
+        FreeTask(&task);
+    }
+    if (writing) EndTaskWrite();
+}
+
+// The window Explorer's taskbar names for these calls.
+static HWND RealBand() {
+    const HWND tray = FindRealTray();
+    const HWND band = tray ? (HWND)GetPropW(tray, kBandProp) : nullptr;
+    return band && band != g_band && IsWindow(band) ? band : nullptr;
+}
+
+// Passes a call on to Explorer the way it came: posted or sent. A shared text
+// block was made for our process, so Explorer gets its own handle to it for
+// the length of the call.
+static LRESULT ForwardToBand(UINT msg, WPARAM wp, LPARAM lp, bool sharedBlock) {
+    const HWND band = RealBand();
+    if (!band) return 0;
+    if (!InSendMessage()) {
+        PostMessageW(band, msg, wp, lp);
+        return 0;
+    }
+    HANDLE explorer = nullptr, theirs = nullptr;
+    if (sharedBlock && lp) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(band, &pid);
+        explorer = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+        if (!explorer || !DuplicateHandle(GetCurrentProcess(), (HANDLE)lp, explorer, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            theirs = nullptr;
+        lp = theirs ? (LPARAM)theirs | (lp & 3) : 0; // without a handle of its own Explorer gets "no text"
+    }
+    DWORD_PTR result = 0;
+    SendMessageTimeoutW(band, msg, wp, lp, SMTO_ABORTIFHUNG, 2000, &result);
+    if (theirs) DuplicateHandle(explorer, theirs, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    if (explorer) CloseHandle(explorer);
+    return (LRESULT)result;
+}
+
+static LRESULT CALLBACK BandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg < WM_USER || msg >= 0xC000) return DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == kBandProgressValue || msg == kBandProgressState || msg == kBandOverlayIcon || msg == kBandOverlayText)
+        RecordTaskCall(msg, (HWND)wp, lp);
+    else if (msg != kBandThumbTooltip)
+        Log(L"task extras: message 0x%04X (wParam %llX, lParam %llX) passed on unread", msg, (UINT64)wp, (UINT64)lp);
+    return ForwardToBand(msg, wp, lp, msg == kBandOverlayText || msg == kBandThumbTooltip);
+}
+
 static void KeepSpyFirst() {
     if (FindWindowW(kSpyClass, nullptr) != g_spy)
         SetWindowPos(g_spy, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -558,6 +715,7 @@ static LRESULT CALLBACK CommandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerHousekeeping) {
             PruneDeadIcons();
+            PruneDeadTasks();
             CheckRealTray();
             KeepSpyFirst();
             PlaceSpy();
@@ -599,11 +757,22 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
             UnmapViewOfFile(g_data);
         }
         if (g_mapping) CloseHandle(g_mapping);
+        if (g_spy) RemovePropW(g_spy, kBandProp); // from here on programs' taskbar button calls fail, as with no taskbar
+        if (g_tasks) {
+            BeginTaskWrite();
+            for (TrayCoreTask& task : g_tasks->tasks)
+                if (task.used) FreeTask(&task);
+            EndTaskWrite();
+            UnmapViewOfFile(g_tasks);
+        }
+        if (g_tasksMapping) CloseHandle(g_tasksMapping);
         if (g_cmd && IsWindow(g_cmd)) DestroyWindow(g_cmd);
+        if (g_band) DestroyWindow(g_band);
         if (g_spy) DestroyWindow(g_spy);
         g_data = nullptr;
-        g_mapping = nullptr;
-        g_spy = g_cmd = nullptr;
+        g_tasks = nullptr;
+        g_mapping = g_tasksMapping = nullptr;
+        g_spy = g_cmd = g_band = nullptr;
         Log(L"exit");
         if (g_log) fclose(g_log);
         g_log = nullptr;
@@ -615,7 +784,10 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
 
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TrayCoreData), TRAYCORE_MAPPING_NAME);
     if (g_mapping) g_data = (TrayCoreData*)MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    if (!g_data) {
+    g_tasksMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TrayCoreTasks),
+                                        TRAYCORE_TASKS_MAPPING_NAME);
+    if (g_tasksMapping) g_tasks = (TrayCoreTasks*)MapViewOfFile(g_tasksMapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!g_data || !g_tasks) {
         Log(L"cannot create the shared memory, error %lu", GetLastError());
         cleanup();
         return 2;
@@ -632,17 +804,31 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
     wc.lpfnWndProc = CommandProc;
     wc.lpszClassName = TRAYCORE_WINDOW_CLASS;
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = BandProc;
+    wc.lpszClassName = kBandClass;
+    RegisterClassExW(&wc);
 
     // Both windows stay hidden. A TrayNotifyWnd child is there for programs that look for one.
     g_cmd = CreateWindowExW(WS_EX_TOOLWINDOW, TRAYCORE_WINDOW_CLASS, L"Tray core", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                             inst, nullptr);
     g_spy = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSpyClass, nullptr, WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0,
                             nullptr, nullptr, inst, nullptr);
-    if (!g_cmd || !g_spy) {
+    g_band = CreateWindowExW(0, kBandClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
+    if (!g_cmd || !g_spy || !g_band) {
         cleanup();
         return 2;
     }
     CreateWindowExW(0, kNotifyClass, nullptr, WS_CHILD, 0, 0, 0, 0, g_spy, nullptr, inst, nullptr);
+
+    // The same start for the taskbar button extras; a reader may hold icon handles
+    // of an earlier run, which are gone with that run.
+    InterlockedExchange(&g_tasks->sequence, g_tasks->sequence | 1);
+    g_tasks->magic = TRAYCORE_TASKS_MAGIC;
+    g_tasks->version = TRAYCORE_VERSION;
+    g_tasks->size = sizeof(TrayCoreTasks);
+    g_tasks->slotCount = TRAYCORE_TASK_SLOTS;
+    for (TrayCoreTask& task : g_tasks->tasks) task = {};
+    InterlockedIncrement(&g_tasks->sequence);
 
     // The memory can be left over from an earlier run (a display program kept it
     // open): start from empty records, but keep counting the sequence and the slot
@@ -662,6 +848,7 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
     g_data->corePid = GetCurrentProcessId();
     InterlockedIncrement(&g_data->sequence);
 
+    SetPropW(g_spy, kBandProp, g_band); // from here on programs' taskbar button calls come to g_band
     KeepSpyFirst();
     g_announcedTray = FindRealTray(); // the broadcast below covers the taskbar that exists now
     PlaceSpy();
@@ -669,7 +856,7 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
     const DWORD hookFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, hookFlags);
     hookReorder = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, OnWinEvent, 0, 0, hookFlags);
-    Log(L"started spy=%p commands=%p realTray=%p", g_spy, g_cmd, g_announcedTray);
+    Log(L"started spy=%p commands=%p band=%p realTray=%p realBand=%p", g_spy, g_cmd, g_band, g_announcedTray, RealBand());
 
     if (g_broadcast) BroadcastTaskbarCreated();
 

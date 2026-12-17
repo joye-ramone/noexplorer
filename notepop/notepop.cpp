@@ -1,0 +1,605 @@
+// notepop.cpp - shows small notices in a corner of the screen, for Windows 10/11
+// with the taskbar hidden. It stands in for what a flashing taskbar button did:
+// telling the user that something wants attention while nothing else shows it.
+// notepop.h says how other programs use it.
+//
+// How it works
+//   Other programs send notices (notepop.h). A notice appears as a card (icon,
+//   title, text) on an orange-brown background for a few seconds and then
+//   shrinks to its icon. Nothing blinks: a new notice shows by its colour. The icon stays
+//   until the program that sent the notice takes it away. All notices sit in
+//   one strip in a corner of the primary monitor; the strip is hidden while
+//   there are none. It is an ordinary always-on-top window: it does not need
+//   Explorer, and it never takes the keyboard.
+//
+//   notepop does not know what a notice is about. Choosing a notice tells its
+//   sender, which then does the right thing (switches to the window, opens its
+//   list).
+//
+// Use
+//     click on a notice         choose it (the sender acts on it)
+//     the hotkey                choose the newest notice
+//     right-click on a notice   remove it without doing anything
+//
+// Usage
+//   notepop.exe [--log FILE] [--hotkey COMBO]
+//   notepop.exe --exit                  close the running instance
+//   notepop.exe --show TITLE [TEXT]     show a notice in the running instance
+//                                       (for scripts; it goes away when chosen)
+//
+//   --hotkey sets the global hotkey and remembers it in notepop.ini, for
+//   example "Ctrl+Alt+G", "Win+F12" or "none". The default is Win+Shift+G.
+//   It also works while the program is running: the running one switches over.
+//   Keys other than F1-F24 need Ctrl, Alt or Win.
+//
+//   notepop.ini, next to the program:
+//     [place]
+//     corner=bottom-right       or bottom-left, top-right, top-left
+//     [keys]
+//     hotkey=Win+Shift+G
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#include <shellscalingapi.h>
+#include <share.h>
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include "notepop.h"
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shcore.lib")
+
+static const wchar_t kDefaultHotkey[] = L"Win+Shift+G";
+static const ULONGLONG kCardMs = 6000; // how long a new notice stays a card
+static const size_t kMaxItems = 12;    // older notices make room for new ones
+enum { kHotkeyId = 1 };
+enum { kTimerTick = 1 };
+enum : UINT { kMsgReloadHotkey = WM_APP + 20 };
+
+struct Item { // one notice
+    HWND sender = nullptr;
+    UINT64 key = 0;
+    std::wstring title, text;
+    HICON icon = nullptr;    // our own copy, or null for the default icon
+    bool quiet = false;      // never a card
+    ULONGLONG cardUntil = 0; // tick count until which it is a card
+    bool card = false;       // how it was laid out
+    RECT rc = {};            // its place in the strip
+};
+
+static HWND g_wnd;
+static std::vector<Item> g_items; // oldest first
+static UINT g_dpi = 96;
+static HFONT g_font; // made for g_dpi
+static UINT g_msgChosen;
+static UINT g_hotMods, g_hotVk;
+static bool g_hotRegistered;
+static std::wstring g_hotText;
+static std::wstring g_iniPath;
+static FILE* g_log;
+
+static void Log(const wchar_t* fmt, ...) {
+    if (!g_log) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fwprintf(g_log, L"%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list ap;
+    va_start(ap, fmt);
+    vfwprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputwc(L'\n', g_log);
+    fflush(g_log);
+}
+
+static int Scale(int v) { return MulDiv(v, (int)g_dpi, 96); }
+static int IconSize() { return GetSystemMetricsForDpi(SM_CXSMICON, g_dpi); }
+static int StripHeight() { return Scale(42); } // also the width of a notice shown as an icon
+static HWND HandleFromWire(UINT32 h) { return (HWND)(LONG_PTR)(LONG)h; }
+
+static std::wstring BoundedString(const WCHAR* s, size_t cap) {
+    size_t n = 0;
+    while (n < cap && s[n]) ++n;
+    return std::wstring(s, n);
+}
+
+static bool IsCard(const Item& item) { return !item.quiet && GetTickCount64() < item.cardUntil; }
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+static void EnsureFont() {
+    static UINT fontDpi = 0;
+    if (g_font && fontDpi == g_dpi) return;
+    if (g_font) DeleteObject(g_font);
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, g_dpi);
+    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    fontDpi = g_dpi;
+}
+
+// Places every notice in the strip and the strip in its corner of the primary
+// monitor. Hides the strip when there is nothing to show.
+static void Layout() {
+    if (g_items.empty()) {
+        KillTimer(g_wnd, kTimerTick);
+        ShowWindow(g_wnd, SW_HIDE);
+        return;
+    }
+    const POINT origin = {0, 0};
+    const HMONITOR mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    UINT dpiX = 96, dpiY = 96;
+    if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) g_dpi = dpiX;
+
+    EnsureFont();
+    HDC dc = GetDC(g_wnd);
+    HGDIOBJ oldFont = SelectObject(dc, g_font);
+    const int height = StripHeight();
+    int x = 0;
+    for (Item& item : g_items) {
+        item.card = IsCard(item);
+        int width = height;
+        if (item.card) {
+            SIZE title = {}, text = {};
+            GetTextExtentPoint32W(dc, item.title.c_str(), (int)item.title.size(), &title);
+            GetTextExtentPoint32W(dc, item.text.c_str(), (int)item.text.size(), &text);
+            width += std::min(std::max((int)std::max(title.cx, text.cx), Scale(60)), Scale(280)) + Scale(12);
+        }
+        item.rc = {x, 0, x + width, height};
+        x += width;
+    }
+    SelectObject(dc, oldFont);
+    ReleaseDC(g_wnd, dc);
+
+    wchar_t corner[32];
+    GetPrivateProfileStringW(L"place", L"corner", L"bottom-right", corner, ARRAYSIZE(corner), g_iniPath.c_str());
+    const bool top = _wcsnicmp(corner, L"top", 3) == 0;
+    const bool left = wcsstr(corner, L"left") != nullptr;
+    const int gap = Scale(12);
+    const int px = left ? mi.rcWork.left + gap : mi.rcWork.right - gap - x;
+    const int py = top ? mi.rcWork.top + gap : mi.rcWork.bottom - gap - height;
+    SetWindowPos(g_wnd, HWND_TOPMOST, px, py, x, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_wnd, nullptr, FALSE);
+    SetTimer(g_wnd, kTimerTick, 500, nullptr);
+}
+
+static int HitTest(POINT pt) {
+    for (size_t i = 0; i < g_items.size(); ++i)
+        if (PtInRect(&g_items[i].rc, pt)) return (int)i;
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Notices
+// ---------------------------------------------------------------------------
+
+static void FreeItem(Item* item) {
+    if (item->icon) DestroyIcon(item->icon);
+    item->icon = nullptr;
+}
+
+static int FindItem(HWND sender, UINT64 key) {
+    for (size_t i = 0; i < g_items.size(); ++i)
+        if (g_items[i].sender == sender && g_items[i].key == key) return (int)i;
+    return -1;
+}
+
+static void RemoveAt(int index, const wchar_t* why) {
+    if (index < 0 || index >= (int)g_items.size()) return;
+    Log(L"remove (%s) sender=%p key=%llX \"%s\"", why, g_items[index].sender, g_items[index].key, g_items[index].title.c_str());
+    FreeItem(&g_items[index]);
+    g_items.erase(g_items.begin() + index);
+}
+
+static void ShowNotice(const NotePopNotice& notice) {
+    const HWND sender = HandleFromWire(notice.sender);
+    const HICON theirs = (HICON)(LONG_PTR)(LONG)notice.icon;
+    const HICON copy = theirs ? CopyIcon(theirs) : nullptr; // the sender may destroy its icon after this call
+    int index = FindItem(sender, notice.key);
+    if (index < 0) {
+        if (g_items.size() >= kMaxItems) RemoveAt(0, L"too many");
+        Item item;
+        item.sender = sender;
+        item.key = notice.key;
+        item.cardUntil = GetTickCount64() + kCardMs;
+        g_items.push_back(item);
+        index = (int)g_items.size() - 1;
+    } else {
+        FreeItem(&g_items[index]); // the same notice again: new content, no new card
+    }
+    Item& item = g_items[index];
+    item.title = BoundedString(notice.title, ARRAYSIZE(notice.title));
+    item.text = BoundedString(notice.text, ARRAYSIZE(notice.text));
+    item.icon = copy;
+    item.quiet = (notice.flags & NOTEPOP_QUIET) != 0;
+    Log(L"show sender=%p key=%llX%s \"%s\" \"%s\"", sender, notice.key, item.quiet ? L" quiet" : L"", item.title.c_str(),
+        item.text.c_str());
+    Layout();
+}
+
+// The user chose a notice: tell its sender. A notice nobody answers for is done with.
+static void Choose(int index) {
+    if (index < 0 || index >= (int)g_items.size()) return;
+    const Item item = g_items[index];
+    Log(L"chosen sender=%p key=%llX \"%s\"", item.sender, item.key, item.title.c_str());
+    if (item.sender && IsWindow(item.sender)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(item.sender, &pid);
+        AllowSetForegroundWindow(pid); // the sender is about to bring a window forward
+        PostMessageW(item.sender, g_msgChosen, (WPARAM)item.key, 0);
+    } else {
+        RemoveAt(index, L"chosen, no sender");
+        Layout();
+    }
+}
+
+// Twice a second while there are notices: cards that have had their time shrink
+// to icons, and notices of programs that are gone are dropped.
+static void Tick() {
+    bool changed = false;
+    for (int i = (int)g_items.size() - 1; i >= 0; --i) {
+        if (g_items[i].sender && !IsWindow(g_items[i].sender)) {
+            RemoveAt(i, L"sender gone");
+            changed = true;
+        } else if (g_items[i].card != IsCard(g_items[i])) {
+            changed = true;
+        }
+    }
+    if (changed) Layout();
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey
+// ---------------------------------------------------------------------------
+
+// Parses "Ctrl+Alt+G", "Win+Shift+G", "Win+F12"... Returns false for text it does
+// not understand. "none" (or "off") is valid and yields *vk == 0: no hotkey.
+static bool ParseHotkey(const std::wstring& text, UINT* mods, UINT* vk) {
+    static const struct {
+        const wchar_t* name;
+        UINT vk;
+    } named[] = {
+        {L"space", VK_SPACE}, {L"tab", VK_TAB},     {L"enter", VK_RETURN}, {L"esc", VK_ESCAPE},  {L"home", VK_HOME},
+        {L"end", VK_END},     {L"insert", VK_INSERT}, {L"delete", VK_DELETE}, {L"pgup", VK_PRIOR}, {L"pgdn", VK_NEXT},
+        {L"left", VK_LEFT},   {L"right", VK_RIGHT}, {L"up", VK_UP},        {L"down", VK_DOWN},   {L"pause", VK_PAUSE},
+    };
+    *mods = 0;
+    *vk = 0;
+    bool functionKey = false;
+    std::wstring lower;
+    for (wchar_t c : text)
+        if (c != L' ') lower += (wchar_t)towlower(c);
+    if (lower == L"none" || lower == L"off") return true;
+
+    size_t start = 0;
+    while (start <= lower.size()) {
+        size_t plus = lower.find(L'+', start);
+        if (plus == std::wstring::npos) plus = lower.size();
+        const std::wstring tok = lower.substr(start, plus - start);
+        start = plus + 1;
+        if (tok.empty() || *vk) return false; // empty part, or something after the key
+        if (tok == L"ctrl" || tok == L"control") *mods |= MOD_CONTROL;
+        else if (tok == L"alt") *mods |= MOD_ALT;
+        else if (tok == L"shift") *mods |= MOD_SHIFT;
+        else if (tok == L"win") *mods |= MOD_WIN;
+        else if (tok.size() == 1 && ((tok[0] >= L'a' && tok[0] <= L'z') || (tok[0] >= L'0' && tok[0] <= L'9')))
+            *vk = (UINT)towupper(tok[0]);
+        else if (tok[0] == L'f' && tok.size() >= 2 && tok.size() <= 3 &&
+                 tok.find_first_not_of(L"0123456789", 1) == std::wstring::npos && _wtoi(tok.c_str() + 1) >= 1 &&
+                 _wtoi(tok.c_str() + 1) <= 24) {
+            *vk = VK_F1 + _wtoi(tok.c_str() + 1) - 1;
+            functionKey = true;
+        } else {
+            for (const auto& n : named)
+                if (tok == n.name) *vk = n.vk;
+            if (!*vk) return false;
+        }
+    }
+    if (!*vk) return false;
+    // A hotkey is taken away from every program. A letter, digit or key like Enter
+    // on its own (or with only Shift) would make that key impossible to type.
+    if (!functionKey && !(*mods & (MOD_CONTROL | MOD_ALT | MOD_WIN))) return false;
+    return true;
+}
+
+static std::wstring ReadHotkeySetting() {
+    wchar_t buf[64];
+    GetPrivateProfileStringW(L"keys", L"hotkey", kDefaultHotkey, buf, ARRAYSIZE(buf), g_iniPath.c_str());
+    return buf;
+}
+
+// Makes `text` the global hotkey, replacing the current one. Text that is not
+// understood (a hand-edited ini can hold anything) falls back to the default.
+static void ApplyHotkey(std::wstring text) {
+    if (g_hotRegistered) UnregisterHotKey(g_wnd, kHotkeyId);
+    g_hotRegistered = false;
+    g_hotText.clear();
+    if (!ParseHotkey(text, &g_hotMods, &g_hotVk)) {
+        Log(L"hotkey \"%s\" not understood, using the default", text.c_str());
+        text = kDefaultHotkey;
+        ParseHotkey(text, &g_hotMods, &g_hotVk);
+    }
+    if (!g_hotVk) {
+        Log(L"hotkey disabled");
+        return;
+    }
+    g_hotText = text;
+    g_hotRegistered = RegisterHotKey(g_wnd, kHotkeyId, g_hotMods | MOD_NOREPEAT, g_hotVk) != FALSE;
+    Log(L"hotkey %s: %s", g_hotText.c_str(), g_hotRegistered ? L"registered" : L"in use by another program");
+}
+
+// ---------------------------------------------------------------------------
+// Window
+// ---------------------------------------------------------------------------
+
+static void Paint(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    HBRUSH back = CreateSolidBrush(RGB(32, 32, 32));
+    HBRUSH border = CreateSolidBrush(RGB(84, 84, 84));
+    HBRUSH attention = CreateSolidBrush(RGB(240, 150, 40));
+    HBRUSH fresh = CreateSolidBrush(RGB(86, 56, 18)); // background of a notice while it is new
+    FillRect(mem, &rc, back);
+
+    EnsureFont();
+    HGDIOBJ oldFont = SelectObject(mem, g_font);
+    SetBkMode(mem, TRANSPARENT);
+    const UINT textFlags = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    const int size = IconSize(), height = StripHeight();
+    for (size_t i = 0; i < g_items.size(); ++i) {
+        const Item& item = g_items[i];
+        // A new notice shows by its colour, steadily: nothing blinks. When it has
+        // had its time as a card it becomes a plain icon with the orange line.
+        if (item.card) FillRect(mem, &item.rc, fresh);
+        if (i > 0) { // a hairline between neighbours
+            const RECT line = {item.rc.left, item.rc.top + Scale(6), item.rc.left + 1, item.rc.bottom - Scale(8)};
+            FillRect(mem, &line, border);
+        }
+        const int lineTop = item.rc.bottom - 1 - Scale(2); // the orange line sits on the bottom edge
+        const RECT mark = {item.rc.left + 1, lineTop, item.rc.right - 1, item.rc.bottom - 1};
+        FillRect(mem, &mark, attention);
+        DrawIconEx(mem, item.rc.left + (height - size) / 2, item.rc.top + (lineTop - size) / 2,
+                   item.icon ? item.icon : LoadIconW(nullptr, IDI_INFORMATION), size, size, 0, nullptr, DI_NORMAL);
+        if (!item.card) continue;
+
+        const int middle = item.rc.top + (lineTop - Scale(1)) / 2;
+        RECT text = {item.rc.left + height, item.rc.top + Scale(2), item.rc.right - Scale(8), middle};
+        SetTextColor(mem, RGB(245, 245, 245));
+        DrawTextW(mem, item.title.c_str(), (int)item.title.size(), &text, textFlags | DT_BOTTOM);
+        text.top = middle;
+        text.bottom = lineTop - Scale(2);
+        SetTextColor(mem, RGB(215, 190, 150));
+        DrawTextW(mem, item.text.c_str(), (int)item.text.size(), &text, textFlags | DT_TOP);
+    }
+    SelectObject(mem, oldFont);
+    FrameRect(mem, &rc, border);
+
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    DeleteObject(back);
+    DeleteObject(border);
+    DeleteObject(attention);
+    DeleteObject(fresh);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_COPYDATA: {
+        const COPYDATASTRUCT* data = (const COPYDATASTRUCT*)lp;
+        if (!data || data->dwData != NOTEPOP_SHOW || !data->lpData || data->cbData < sizeof(NotePopNotice)) return 0;
+        NotePopNotice notice;
+        memcpy(&notice, data->lpData, sizeof(notice));
+        if (notice.size != sizeof(notice)) return 0;
+        ShowNotice(notice);
+        return 1;
+    }
+    case NP_REMOVE: {
+        const int index = FindItem((HWND)wp, (UINT64)lp);
+        if (index < 0) return 0;
+        RemoveAt(index, L"sender asked");
+        Layout();
+        return 1;
+    }
+    case NP_CLEAR:
+        for (int i = (int)g_items.size() - 1; i >= 0; --i)
+            if (g_items[i].sender == (HWND)wp) RemoveAt(i, L"sender cleared");
+        Layout();
+        return 1;
+    case WM_HOTKEY:
+        if (wp == kHotkeyId) Choose((int)g_items.size() - 1); // the newest
+        return 0;
+    case kMsgReloadHotkey:
+        ApplyHotkey(ReadHotkeySetting());
+        return 0;
+    case WM_TIMER:
+        if (wp == kTimerTick) Tick();
+        return 0;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE; // a click never takes the keyboard away from the user's window
+    case WM_LBUTTONUP: {
+        const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        Choose(HitTest(pt));
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        const int index = HitTest(pt);
+        if (index >= 0) {
+            RemoveAt(index, L"dismissed");
+            Layout();
+        }
+        return 0;
+    }
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        Layout(); // the monitor or its work area may have changed
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        Paint(hwnd);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_hotRegistered) UnregisterHotKey(hwnd, kHotkeyId);
+        g_hotRegistered = false;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+struct Options {
+    bool exit = false;
+    bool show = false;
+    bool hasHotkey = false;
+    std::wstring hotkey, logPath, showTitle, showText;
+};
+
+static Options ParseCommandLine() {
+    Options opt;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return opt;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring a = argv[i];
+        if (a == L"--exit") {
+            opt.exit = true;
+        } else if (a == L"--hotkey" && i + 1 < argc) {
+            opt.hotkey = argv[++i];
+            opt.hasHotkey = true;
+        } else if (a == L"--log" && i + 1 < argc) {
+            opt.logPath = argv[++i];
+        } else if (a == L"--show" && i + 1 < argc) {
+            opt.show = true;
+            opt.showTitle = argv[++i];
+            if (i + 1 < argc && wcsncmp(argv[i + 1], L"--", 2) != 0) opt.showText = argv[++i];
+        }
+    }
+    LocalFree(argv);
+    return opt;
+}
+
+// Creates the window and runs until it is closed. Everything acquired here is
+// released again on every way out.
+static int Run(HINSTANCE inst, const Options& opt) {
+    auto cleanup = [&] {
+        if (g_wnd && IsWindow(g_wnd)) DestroyWindow(g_wnd);
+        g_wnd = nullptr;
+        for (Item& item : g_items) FreeItem(&item);
+        g_items.clear();
+        if (g_font) DeleteObject(g_font);
+        g_font = nullptr;
+        Log(L"exit");
+        if (g_log) fclose(g_log);
+        g_log = nullptr;
+    };
+
+    if (!opt.logPath.empty()) g_log = _wfsopen(opt.logPath.c_str(), L"w, ccs=UTF-8", _SH_DENYWR); // others may read it
+    g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpfnWndProc = WindowProc;
+    wc.lpszClassName = NOTEPOP_WINDOW_CLASS;
+    RegisterClassExW(&wc);
+
+    g_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, NOTEPOP_WINDOW_CLASS, L"Note pop", WS_POPUP, 0,
+                            0, 0, 0, nullptr, nullptr, inst, nullptr);
+    if (!g_wnd) {
+        cleanup();
+        return 2;
+    }
+
+    ApplyHotkey(ReadHotkeySetting());
+    Log(L"started window=%p", g_wnd);
+    if (g_hotVk && !g_hotRegistered) {
+        const std::wstring text = L"The hotkey " + g_hotText +
+                                  L" is in use by another program, so it does not choose the newest notice.\n\n"
+                                  L"Notices still appear and can be clicked. To choose another hotkey:\n"
+                                  L"notepop.exe --hotkey Ctrl+Alt+G";
+        MessageBoxW(nullptr, text.c_str(), L"Note pop", MB_OK | MB_ICONWARNING);
+    }
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    cleanup();
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    wchar_t exePath[MAX_PATH];
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    g_iniPath = exePath;
+    const size_t dotPos = g_iniPath.find_last_of(L'.');
+    if (dotPos != std::wstring::npos) g_iniPath.resize(dotPos);
+    g_iniPath += L".ini";
+
+    const Options opt = ParseCommandLine();
+
+    if (opt.exit) {
+        if (HWND running = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr)) PostMessageW(running, WM_CLOSE, 0, 0);
+        return 0;
+    }
+    if (opt.show) // a notice from a script: nobody answers for it, so it goes away when chosen
+        return NotePopShow(nullptr, GetTickCount64(), opt.showTitle.c_str(), opt.showText.c_str(), nullptr, 0) ? 0 : 1;
+
+    // --hotkey saves the setting; whichever instance is (or becomes) the running one reads it from the ini.
+    if (opt.hasHotkey) {
+        UINT mods, vk;
+        if (ParseHotkey(opt.hotkey, &mods, &vk)) {
+            WritePrivateProfileStringW(L"keys", L"hotkey", opt.hotkey.c_str(), g_iniPath.c_str());
+        } else {
+            const std::wstring text = L"The hotkey \"" + opt.hotkey +
+                                      L"\" was not understood, so the hotkey was not changed.\n\n"
+                                      L"Examples: Ctrl+Alt+G, Win+Shift+G, Win+F12, none.\n"
+                                      L"Keys other than F1-F24 need Ctrl, Alt or Win.";
+            MessageBoxW(nullptr, text.c_str(), L"Note pop", MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\NotePop.SingleInstance");
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Already running. With --hotkey, the running one switches to the new hotkey.
+        if (opt.hasHotkey)
+            if (HWND running = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr)) PostMessageW(running, kMsgReloadHotkey, 0, 0);
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    const int result = Run(inst, opt);
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return result;
+}
