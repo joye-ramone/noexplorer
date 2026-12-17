@@ -464,6 +464,14 @@ clicks in that test were posted messages and the test icon has no menu: whether
 a real program's menu opens at the strip and closes properly has not been
 tried.
 
+A picture in the strip could go wrong when a program sent its new picture
+twice in a row (a keyboard layout script does): `traycore` makes a new icon
+handle for each one and destroys the one before, and `notepop` was given a
+handle that was gone by the time it copied the picture. It then showed its
+default picture, a blue "i". Now `trayhost` hands over a copy of its own, and
+`notepop` keeps the picture it has when a copy fails. A script that sends each
+new picture twice lost 6 of 60 before and none of 180 after.
+
 Not checked yet:
 
 - **A real logon.** Whether the task starts the recorder early enough to hear
@@ -628,6 +636,10 @@ again).
   `ApplicationFrameHost.exe` that owns the window frame.
 - **Tray:** each record has the process id and the file name;
   `TrayCoreProgramPath()` in [traycore.h](tray/traycore.h) gives the full path.
+  A process of another account cannot be opened (the NVIDIA icon belongs to a
+  helper that runs as SYSTEM in the user's session). For such a process
+  traycore takes the file name from the system's process list, and the full
+  path stays unknown.
 - **Matching the two:** compare process ids. Where a program registers its tray
   icon from a helper process, the ids differ and the path is the fallback.
 

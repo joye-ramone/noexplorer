@@ -137,6 +137,7 @@ struct TrayIcon { // one of traycore's records, plus where this program draws it
     RECT iconRc = {}; // the icon's own cell inside rc
     int titlePx = 0;  // width of the title text in list view, before it is cut to fit
     UINT64 look = 0;      // what the picture looks like (a number made from its pixels), 0 = not known
+    HICON lookOf = nullptr; // traycore's handle that "look" was taken from: the same handle is the same picture
     bool changed = false; // the picture changed while the list was closed, and the list was not opened since
     bool live = false;        // live mode: notepop shows it all the time, and it is never marked
     bool liveSent = false;    // notepop has its current picture
@@ -650,13 +651,33 @@ static bool WantsLive(const TrayIcon& ic, bool differs, ULONGLONG now, int liveC
     return differs && ic.burst >= g_often && liveCount < kMaxLive;
 }
 
-static void SendLive(TrayIcon* ic) {
-    ic->liveSent = NotePopShow(g_bar, IconKey(*ic), RowTitle(*ic).c_str(), ic->exe.c_str(), ic->icon, NOTEPOP_LIVE);
+// Shows an icon in notepop, as a notice or as a live item. notepop copies the
+// picture while it handles the message. traycore makes a new icon handle each
+// time the program sends a picture (also the same picture again) and destroys
+// the one before, and a handle that goes at that moment would leave notepop
+// without the picture. So notepop gets a copy of our own: "own" when the caller
+// has made one, else one is made here. False: nothing was shown, because
+// traycore's handle is gone already; its next handle is on the way.
+static bool ShowInPop(const TrayIcon& ic, HICON own, UINT32 flags) {
+    HICON made = nullptr;
+    if (!own && ic.icon) {
+        made = CopyIcon(ic.icon);
+        if (!made) {
+            Log(L"slot %u \"%s\": the picture was replaced before it could be sent", ic.slot, RowTitle(ic).c_str());
+            return false;
+        }
+        own = made;
+    }
+    const bool shown = NotePopShow(g_bar, IconKey(ic), RowTitle(ic).c_str(), ic.exe.c_str(), own, flags);
+    if (made) DestroyIcon(made);
+    return shown;
 }
+
+static void SendLive(TrayIcon* ic, HICON own = nullptr) { ic->liveSent = ShowInPop(*ic, own, NOTEPOP_LIVE); }
 
 // Moves an icon into live mode or out of it. Going live turns its notice, if it
 // has one, into the live item (same key); leaving takes the item out of the strip.
-static void SetLive(TrayIcon* ic, bool live) {
+static void SetLive(TrayIcon* ic, bool live, HICON own = nullptr) {
     if (ic->live == live) return;
     Log(L"live %s: slot %u \"%s\" (%s)%s", live ? L"on" : L"off", ic->slot, RowTitle(*ic).c_str(), ic->exe.c_str(),
         !live ? L"" : InProgramList(g_live, ic->exe) ? L", listed" : L", changes often");
@@ -664,7 +685,7 @@ static void SetLive(TrayIcon* ic, bool live) {
     ic->liveSent = false;
     ic->changed = false;
     ic->burst = 0;
-    if (live) SendLive(ic);
+    if (live) SendLive(ic, own);
     else NotePopRemove(g_bar, IconKey(*ic));
 }
 
@@ -734,6 +755,7 @@ static void SyncIcons() {
             if (old.slot == ic.slot && old.generation == ic.generation) was = &old;
         if (was) {
             ic.look = was->look;
+            ic.lookOf = was->lookOf;
             ic.changed = was->changed;
             ic.live = was->live;
             ic.liveSent = was->liveSent;
@@ -748,10 +770,23 @@ static void SyncIcons() {
             }
             continue;
         }
-        const UINT64 look = IconLook(ic.icon);
-        if (!look) continue;
+        // The pixels are read from a copy of our own, and that copy is what notepop
+        // gets: traycore can replace its handle at any moment. A handle seen before
+        // needs no second look.
+        struct OwnIcon {
+            HICON h = nullptr;
+            ~OwnIcon() { if (h) DestroyIcon(h); }
+        } own;
+        const bool sameHandle = ic.look && ic.lookOf == ic.icon;
+        if (!sameHandle) own.h = ic.icon ? CopyIcon(ic.icon) : nullptr;
+        const UINT64 look = sameHandle ? ic.look : IconLook(own.h);
+        if (!look) {
+            if (ic.icon) Log(L"slot %u \"%s\": the picture was replaced while it was read", ic.slot, RowTitle(ic).c_str());
+            continue; // the handle is gone already: traycore's next notice brings the new one
+        }
         const bool differs = was && was->look && look != was->look;
         ic.look = look;
+        ic.lookOf = ic.icon;
         if (differs) { // how often it changes: counted in one-minute stretches
             if (now - ic.burstStart > 60000) {
                 ic.burstStart = now;
@@ -763,15 +798,15 @@ static void SyncIcons() {
         const bool wantLive = WantsLive(ic, differs, now, liveCount);
         if (wantLive != ic.live) {
             liveCount += wantLive ? 1 : -1;
-            SetLive(&ic, wantLive); // also sends the picture
+            SetLive(&ic, wantLive, own.h); // also sends the picture
         } else if (ic.live && (differs || !ic.liveSent)) {
-            SendLive(&ic);
+            SendLive(&ic, own.h);
         }
         if (ic.live) continue; // not a notice: no mark
         if (!differs || !g_markChanges || BarVisible() || InProgramList(g_quiet, ic.exe)) continue;
         if (!ic.changed) Log(L"mark: slot %u \"%s\" (%s) changed its picture", ic.slot, RowTitle(ic).c_str(), ic.exe.c_str());
         ic.changed = true;
-        NotePopShow(g_bar, IconKey(ic), RowTitle(ic).c_str(), ic.exe.c_str(), ic.icon, NOTEPOP_QUIET); // also updates the picture
+        ShowInPop(ic, own.h, NOTEPOP_QUIET); // also updates the picture
     }
     for (const TrayIcon& old : g_icons) { // a marked or live icon that is gone takes its notice along
         if (!old.changed && !old.live) continue;

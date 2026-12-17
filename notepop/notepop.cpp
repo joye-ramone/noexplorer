@@ -220,6 +220,8 @@ static void ShowNotice(const NotePopNotice& notice) {
     const HWND sender = HandleFromWire(notice.sender);
     const HICON theirs = (HICON)(LONG_PTR)(LONG)notice.icon;
     const HICON copy = theirs ? CopyIcon(theirs) : nullptr; // the sender may destroy its icon after this call
+    const bool lost = theirs && !copy; // the icon was gone before we could copy it: keep the picture we have
+    if (lost) Log(L"the icon of sender=%p key=%llX could not be copied", sender, notice.key);
     int index = FindItem(sender, notice.key);
     if (index < 0) {
         if (g_items.size() >= kMaxItems) { // the oldest notice makes room; a live item only when there is nothing else
@@ -234,13 +236,13 @@ static void ShowNotice(const NotePopNotice& notice) {
         item.cardUntil = GetTickCount64() + kCardMs;
         g_items.push_back(item);
         index = (int)g_items.size() - 1;
-    } else {
+    } else if (!lost) {
         FreeItem(&g_items[index]); // the same notice again: new content, no new card
     }
     Item& item = g_items[index];
     item.title = BoundedString(notice.title, ARRAYSIZE(notice.title));
     item.text = BoundedString(notice.text, ARRAYSIZE(notice.text));
-    item.icon = copy;
+    if (!lost) item.icon = copy;
     item.quiet = (notice.flags & NOTEPOP_QUIET) != 0;
     item.live = (notice.flags & NOTEPOP_LIVE) != 0;
     Log(L"show sender=%p key=%llX%s \"%s\" \"%s\"", sender, notice.key, item.live ? L" live" : item.quiet ? L" quiet" : L"",

@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -192,15 +193,30 @@ static void OwnerOf(HWND hwnd, TrayCoreIcon* ic) {
     GetWindowThreadProcessId(hwnd, &pid);
     ic->pid = pid;
     ic->exe[0] = 0;
-    HANDLE proc = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
-    if (!proc) return;
-    wchar_t path[MAX_PATH];
-    DWORD len = ARRAYSIZE(path);
-    if (QueryFullProcessImageNameW(proc, 0, path, &len)) {
-        const wchar_t* slash = wcsrchr(path, L'\\');
-        wcsncpy_s(ic->exe, slash ? slash + 1 : path, _TRUNCATE);
+    if (!pid) return;
+    if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH];
+        DWORD len = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(proc, 0, path, &len)) {
+            const wchar_t* slash = wcsrchr(path, L'\\');
+            wcsncpy_s(ic->exe, slash ? slash + 1 : path, _TRUNCATE);
+        }
+        CloseHandle(proc);
     }
-    CloseHandle(proc);
+    if (ic->exe[0]) return;
+    // A process of another account (a service's helper that runs as SYSTEM in the
+    // user's session) cannot be opened. The system's process list still has its
+    // file name, and reading that list needs no access to the process.
+    const HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (list == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W entry = {sizeof(entry)};
+    for (BOOL more = Process32FirstW(list, &entry); more; more = Process32NextW(list, &entry)) {
+        if (entry.th32ProcessID == pid) {
+            wcsncpy_s(ic->exe, entry.szExeFile, _TRUNCATE);
+            break;
+        }
+    }
+    CloseHandle(list);
 }
 
 // Returns TRUE when the message was accepted, like the real tray does.
