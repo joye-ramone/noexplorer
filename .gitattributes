@@ -1,0 +1,2 @@
+# Batch files need CRLF (labels and calls break with LF), also on GitHub's runner
+*.bat text eol=crlf
