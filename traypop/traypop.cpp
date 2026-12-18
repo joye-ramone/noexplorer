@@ -40,8 +40,14 @@
 //   submenu), stays where its program puts it.
 //   Tab closes the list and opens taskpop's list of windows in its place, when
 //   taskpop.exe is running (without it Tab selects the next icon).
-//   Under the list a few lines name these keys; [bar] hints=0 in traypop.ini
-//   hides them.
+//   Letters and digits typed into the list find an icon by its title or program:
+//   the selection goes to the best row, the others are drawn darker, and the
+//   arrow keys go from one found row to another. Backspace takes a letter back,
+//   Esc all of them; a second Esc closes the list (poplist.h).
+//   Shift+Delete kills the icon's program without asking it, for one that hangs;
+//   the bottom line asks first: Enter, or Esc. Only in the list view.
+//   Under the list a line names these keys; [bar] hints=0 in traypop.ini
+//   hides it.
 //   Switch off with "Show only on the hotkey, centred" in the bar's own menu:
 //   then the bar is always visible at the place it was dragged to. The choice
 //   is kept in traypop.ini; --popup picks one for a single run. Without a
@@ -79,9 +85,11 @@
 //   It also works while the host is running: the running host switches over.
 //   Keys other than F1-F24 need Ctrl, Alt or Win.
 //
-//   Drag the bar by its grip: the dotted strip above the list, or the left
-//   edge of the icon row. Right-click the grip for the bar's own menu
-//   (Keyboard mode / Vertical list with titles / Reload icons / Exit).
+//   Drag the bar by its grip: the title line of the list, or the left edge of
+//   the icon row. The list that opens on the hotkey keeps that place until it
+//   closes; the next time it opens in the middle again. Right-click the grip
+//   for the bar's own menu (Keyboard mode / Vertical list with titles / Key
+//   hints / Reload icons / Exit).
 //
 //   Only icons that can be clicked are listed. An icon whose program never told
 //   traycore its callback message (it was picked up from an update, or it is
@@ -116,6 +124,7 @@
 #include <string>
 #include <vector>
 #include "traycore.h"
+#include "../common/poplist.h"
 #include "../notepop/notepop.h"
 
 #pragma comment(lib, "user32.lib")
@@ -130,7 +139,7 @@
 static const wchar_t kBarClass[] = L"TrayPopWindow";
 
 enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4, kTimerClickClose = 8, kTimerAfterClick = 16, kTimerCatch = 32, kTimerBusy = 64 };
-enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104 };
+enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104, kCmdHints = 105 };
 enum { kHotkeyId = 1 };
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+B";
 static const UINT kMsgEnterKeys = WM_APP + 10; // posted to the bar: enter keyboard mode
@@ -206,6 +215,8 @@ static bool g_shown = false;    // popup mode: the bar is open right now
 static RECT g_popupArea = {};   // popup mode: work area of the monitor the bar opens on
 static int g_popupTop = 0;      // popup mode: top edge, kept while the bar is open so rows do not jump
 static bool g_popupTopSet = false;
+static int g_popupLeft = 0;         // popup mode: left edge, once the user has dragged the open bar
+static bool g_popupMoved = false;   // ... which holds until the bar closes
 static POINT g_cursorBefore = {}; // where the mouse pointer was when the bar opened
 static POINT g_cursorSet = {};    // where a keyboard click last put the mouse pointer
 static bool g_cursorMoved = false; // the keyboard moved the mouse pointer since the bar opened
@@ -214,7 +225,9 @@ static DWORD g_lastClickPid = 0;   // program whose icon was clicked last
 static HWND g_keyClickHwnd = nullptr; // icon window of the last keyboard click: its menu is watched
 static ULONGLONG g_keyClickAt = 0;    // when that click was sent
 static bool g_listView = true;  // one row per icon with its title and program; false: a single row of icons
-static HFONT g_font;            // text font of the list view, made for g_dpi
+static PopListFonts g_fonts;    // of the list view, made for g_dpi
+static PopListFind g_find;      // what was typed to find an icon
+static PopListKill g_kill;      // the question whether to kill a program
 static int g_titleWidth, g_exeWidth; // column widths of the list view
 static FILE* g_log;
 static std::wstring g_iniPath;
@@ -258,17 +271,27 @@ static std::wstring BoundedString(const WCHAR* s, size_t cap) {
 // ---------------------------------------------------------------------------
 
 static int IconSize() { return GetSystemMetricsForDpi(SM_CXSMICON, g_dpi); }
-static int CellSize() { return IconSize() + Scale(10); }
-static int GripWidth() { return Scale(12); } // also the height of the list view's grip strip
-static int Margin() { return Scale(3); }
+static int CellSize() { return IconSize() + Scale(g_listView ? 14 : 10); } // also the height of a list row
+static int GripWidth() { return Scale(12); } // of the icon row
+static int Margin() { return Scale(g_listView ? 4 : 3); }
+// In the list, from the window's left edge: the icon's cell, and the title. The
+// icon and the title stand where taskpop's list has them.
+static int ListCellLeft() { return Margin() + Scale(6); }
+static int ListTitleLeft() { return ListCellLeft() + CellSize() + Scale(1); }
 
 // Popup mode needs a way to open the bar. Without a working hotkey the bar
 // stays on screen at its saved place, as if the setting were off.
 static bool PopupMode() { return g_popup && g_hotRegistered; }
 static bool BarVisible() { return !PopupMode() || g_shown; }
 
-// The grip is the left edge of the icon row, or the strip above the list.
-static bool InGrip(POINT clientPt) { return (g_listView ? clientPt.y : clientPt.x) < GripWidth(); }
+static int g_hintsTop; // y of the line of key hints under the list
+
+static int TitleHeight() { return PopListTitleHeight(g_fonts); } // of the list; Layout() has made the fonts
+static int ListTop() { return TitleHeight() + Margin(); }        // where the first row starts
+
+// The grip is the left edge of the icon row, or the title line of the list. It
+// drags the bar, and a right-click on it opens the bar's menu.
+static bool InGrip(POINT clientPt) { return g_listView ? clientPt.y < TitleHeight() : clientPt.x < GripWidth(); }
 
 // A tooltip on one line: its non-empty lines, without surrounding blanks, joined
 // with " | ". "OneDrive - Personal" over "Backed up and synced" becomes
@@ -300,115 +323,46 @@ static std::wstring RowTitle(const TrayIcon& ic) {
 }
 static std::wstring RowExe(const TrayIcon& ic) { return TipOneLine(ic.tip).empty() ? L"" : ic.exe; }
 
-static void EnsureFont() {
-    static UINT fontDpi = 0;
-    if (g_font && fontDpi == g_dpi) return;
-    if (g_font) DeleteObject(g_font);
-    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, g_dpi);
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    fontDpi = g_dpi;
-}
-
-// Column widths the list view needs for the current icons. The title column moves
-// in steps, so that a title changing by a few pixels does not resize the list.
-static void MeasureList(int* titleWidth, int* exeWidth) {
-    EnsureFont();
+// Column widths of the list view for the current icons. The title has what the
+// program names leave.
+static void MeasureList(int width, int* titleWidth, int* exeWidth) {
+    PopListEnsureFonts(&g_fonts, g_dpi);
     HDC dc = GetDC(g_bar);
-    HGDIOBJ old = SelectObject(dc, g_font);
-    int title = 0, exe = 0;
+    HGDIOBJ old = SelectObject(dc, g_fonts.rows);
+    int exe = 0;
     for (auto& ic : g_icons) {
         if (!ic.shown()) continue;
-        SIZE sz = {};
-        const std::wstring t = RowTitle(ic), e = RowExe(ic);
-        GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
-        title = std::max<int>(title, sz.cx);
-        GetTextExtentPoint32W(dc, e.c_str(), (int)e.size(), &sz);
-        exe = std::max<int>(exe, sz.cx);
+        const std::wstring e = RowExe(ic);
+        exe = std::max(exe, PopListTextWidth(dc, e.c_str(), e.size()));
     }
     SelectObject(dc, old);
     ReleaseDC(g_bar, dc);
-    const int step = Scale(16);
-    title = (std::max(title, Scale(96)) + step - 1) / step * step;
-    *titleWidth = std::min(title, Scale(320));
-    *exeWidth = std::min(exe, Scale(160));
+    *exeWidth = std::min(exe + Scale(2), width / 4);
+    *titleWidth = std::max(1, width - ListTitleLeft() - Scale(14) - *exeWidth - Scale(8) - Margin());
+}
+
+// Room for the list: the monitor it opens on, or (always visible) the one it is on.
+static int ListWidth() {
+    RECT area = g_popupArea;
+    if (!PopupMode()) {
+        MONITORINFO mi = {sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromPoint(g_anchor, MONITOR_DEFAULTTOPRIMARY), &mi)) area = mi.rcWork;
+    }
+    if (IsRectEmpty(&area)) SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    return PopListWidth(area.right - area.left, g_dpi);
 }
 
 static bool ListColumnsChanged() {
     int title, exe;
-    MeasureList(&title, &exe);
+    MeasureList(ListWidth(), &title, &exe);
     return title != g_titleWidth || exe != g_exeWidth;
 }
 
 // What an empty list says.
 static const wchar_t* EmptyText() { return g_core ? L"No icons" : L"traycore.exe is not running"; }
 
-static int TextWidth(const wchar_t* text) {
-    EnsureFont();
-    HDC dc = GetDC(g_bar);
-    HGDIOBJ old = SelectObject(dc, g_font);
-    SIZE sz = {};
-    GetTextExtentPoint32W(dc, text, (int)wcslen(text), &sz);
-    SelectObject(dc, old);
-    ReleaseDC(g_bar, dc);
-    return sz.cx;
-}
-
-// ---------------------------------------------------------------------------
-// Key hints: a few lines under the list that name the keys
-// ---------------------------------------------------------------------------
-
-struct Hint {
-    const wchar_t* keys; // "Shift+Enter"
-    const wchar_t* what; // "menu"
-};
-struct HintPlace { // where Layout() put a hint, in client coordinates
-    const Hint* hint;
-    int x, y, keysWidth;
-};
-static const Hint kHints[] = {
-    {L"\u2191\u2193", L"select"}, {L"Enter", L"click"},  {L"Shift+Enter", L"menu"},
-    {L"Ctrl+Enter", L"double click"}, {L"Tab", L"windows"},              {L"Esc", L"close"},
-};
-static std::vector<HintPlace> g_hintPlaces;
-static int g_hintsTop; // y of the line above the hints
-
 // taskpop's window, when taskpop.exe is running: Tab goes to its list.
 static HWND WindowList() { return FindWindowW(L"TaskPopWindow", nullptr); }
-
-// Puts the hints in lines under "top", as many to a line as "width" holds, and
-// returns the height they take (0 when they are switched off). "width" grows
-// when a single hint is wider than it.
-static int PlaceHints(int top, int* width) {
-    g_hintPlaces.clear();
-    g_hintsTop = top;
-    if (!g_hints) return 0;
-    const bool windows = WindowList() != nullptr;
-    EnsureFont();
-    HDC dc = GetDC(g_bar);
-    HGDIOBJ old = SelectObject(dc, g_font);
-    TEXTMETRICW tm = {};
-    GetTextMetricsW(dc, &tm);
-    const int pad = Scale(8), between = Scale(14), keyGap = Scale(5), lineHeight = tm.tmHeight + Scale(3);
-    int x = pad, y = top + Scale(5);
-    for (const Hint& hint : kHints) {
-        if (!windows && wcscmp(hint.keys, L"Tab") == 0) continue; // nothing to switch to
-        SIZE keys = {}, what = {};
-        GetTextExtentPoint32W(dc, hint.keys, (int)wcslen(hint.keys), &keys);
-        GetTextExtentPoint32W(dc, hint.what, (int)wcslen(hint.what), &what);
-        const int w = keys.cx + keyGap + what.cx;
-        *width = std::max<int>(*width, w + 2 * pad);
-        if (x > pad && x + w > *width - pad) {
-            x = pad;
-            y += lineHeight;
-        }
-        g_hintPlaces.push_back({&hint, x, y, (int)keys.cx});
-        x += w + between;
-    }
-    SelectObject(dc, old);
-    ReleaseDC(g_bar, dc);
-    return y + lineHeight + Scale(3) - top;
-}
 
 static WPARAM IconParam(const TrayIcon& ic, UINT extra) { return TrayCoreIconParam(ic.slot, ic.generation, extra); }
 
@@ -519,11 +473,10 @@ static void Layout() {
     const int cell = CellSize(), margin = Margin();
     int width, height;
     if (g_listView) {
-        // Grip strip on top, then one row per icon: icon, title, program.
-        MeasureList(&g_titleWidth, &g_exeWidth);
-        width = margin + cell + Scale(4) + g_titleWidth + (g_exeWidth ? Scale(14) + g_exeWidth : 0) + Scale(8) + margin;
-        PlaceHints(0, &width); // only for the width: the widest hint has to fit
-        int y = GripWidth();
+        // The title line, then one row per icon: icon, title, program.
+        width = ListWidth();
+        MeasureList(width, &g_titleWidth, &g_exeWidth);
+        int y = ListTop();
         int visible = 0;
         for (auto& ic : g_icons) {
             if (!ic.shown()) {
@@ -532,18 +485,14 @@ static void Layout() {
                 continue;
             }
             SetRect(&ic.rc, margin, y, width - margin, y + cell);
-            SetRect(&ic.iconRc, margin, y, margin + cell, y + cell);
+            SetRect(&ic.iconRc, ListCellLeft(), y, ListCellLeft() + cell, y + cell);
             y += cell;
             ++visible;
         }
-        if (visible == 0) { // one row that says why there is nothing to list
-            y += cell;
-            width = std::max(width, 2 * margin + Scale(16) + TextWidth(EmptyText()));
-        }
-        height = y + margin;
-        height += PlaceHints(height, &width);
+        if (visible == 0) y += cell; // one row that says why there is nothing to list
+        g_hintsTop = y + margin;
+        height = g_hintsTop + (g_hints || g_kill.active() ? PopListHintsHeight(g_fonts) : 0);
     } else {
-        g_hintPlaces.clear();
         int x = GripWidth();
         int visible = 0;
         for (auto& ic : g_icons) {
@@ -578,6 +527,7 @@ static void Layout() {
             g_popupTop = std::max<int>(area.top, area.top + (area.bottom - area.top - height) / 2);
             g_popupTopSet = g_shown;
         }
+        if (g_popupMoved) left = g_popupLeft;
         top = g_popupTop;
     } else if (!g_dragging) {
         // A saved position can point at a monitor that is no longer there.
@@ -1179,6 +1129,7 @@ static void ShowPopup() {
     if (GetMonitorInfoW(mon, &mi)) g_popupArea = mi.rcWork;
     g_shown = true;
     g_popupTopSet = false;
+    g_popupMoved = false;
     Log(L"popup: open on monitor %ld,%ld-%ld,%ld, pointer was at %ld,%ld", g_popupArea.left, g_popupArea.top,
         g_popupArea.right, g_popupArea.bottom, g_cursorBefore.x, g_cursorBefore.y);
     Layout();
@@ -1207,6 +1158,8 @@ static void EnterKeyMode() {
     }
     SetFocus(g_bar);
     g_keyMode = true;
+    g_find.clear();
+    g_kill.clear();
     if (opened) { // an icon that changed its picture comes first
         for (size_t i = 0; i < g_icons.size(); ++i) {
             if (!g_icons[i].shown() || !g_icons[i].changed) continue;
@@ -1268,6 +1221,8 @@ static void RestoreForeground() {
 static void ExitKeyMode(bool restoreForeground) {
     if (!g_keyMode) return;
     g_keyMode = false;
+    g_find.clear();
+    g_kill.clear();
     Log(L"keyboard mode off");
     InvalidateRect(g_bar, nullptr, FALSE);
     UpdateKeyTip();
@@ -1321,8 +1276,10 @@ static void HidePopup(bool afterClick = false) {
         const HWND fg = GetForegroundWindow();
         if (fg == g_bar || !IsRealWindow(fg)) RestoreForeground();
     }
+    if (g_dragging) ReleaseCapture(); // closed with a key in the middle of a drag
     g_shown = false;
     g_popupTopSet = false;
+    g_popupMoved = false;
     ClearMarks();
     POINT now;
     GetCursorPos(&now);
@@ -1578,18 +1535,56 @@ static void SwitchToWindowList() {
     PostMessageW(windows, g_msgOpenWindows, 0, 0);
 }
 
-// dir is +1 or -1; wraps around and skips hidden icons.
+static int RankOf(const TrayIcon& ic) { return PopListRank(g_find, RowTitle(ic), RowExe(ic)); }
+
+// dir is +1 or -1; wraps around and skips hidden icons. With a text typed it goes
+// from one found icon to another, as long as there is one.
 static void MoveSelection(int dir) {
     const int n = (int)g_icons.size();
     if (n == 0) return;
+    bool found = false;
+    for (const TrayIcon& ic : g_icons) found = found || (g_find.active() && ic.shown() && RankOf(ic) >= 0);
     int i = SelectionValid() ? g_sel : (dir > 0 ? -1 : 0);
     for (int step = 0; step < n; ++step) {
         i = (i + dir + n) % n;
-        if (g_icons[i].shown()) {
+        if (g_icons[i].shown() && (!found || RankOf(g_icons[i]) >= 0)) {
             g_sel = i;
             break;
         }
     }
+    InvalidateRect(g_bar, nullptr, FALSE);
+    UpdateKeyTip();
+}
+
+// Selects the icon the typed text fits best; among equals the selected one stays.
+// False: no icon has the text.
+static bool SelectFound() {
+    int best = -1, bestRank = INT_MAX;
+    for (int i = 0; i < (int)g_icons.size(); ++i) {
+        const int fits = g_icons[i].shown() ? RankOf(g_icons[i]) : -1;
+        if (fits < 0) continue;
+        const int rank = fits * 2 + (i == g_sel ? 0 : 1);
+        if (rank < bestRank) {
+            best = i;
+            bestRank = rank;
+        }
+    }
+    if (best < 0) return false;
+    g_sel = best;
+    return true;
+}
+
+// A typed character: find an icon. One that would leave no icon is not taken.
+static void OnChar(wchar_t ch, LPARAM lp) {
+    if (!g_keyMode || g_clickHidden || g_kill.active()) return;
+    PopListFind before = g_find;
+    if (!PopListTyped(&g_find, ch, lp)) return;
+    if (!SelectFound()) {
+        Log(L"find: nothing has \"%s\"", g_find.readings[0].text.c_str());
+        g_find = std::move(before);
+        return;
+    }
+    Log(L"find \"%s\": %d \"%s\"", g_find.readings[0].text.c_str(), g_sel, RowTitle(g_icons[g_sel]).c_str());
     InvalidateRect(g_bar, nullptr, FALSE);
     UpdateKeyTip();
 }
@@ -1934,11 +1929,42 @@ static void ClickSelection(ClickKind kind, bool again) {
     }
 }
 
+// Shift+Delete: asks whether to kill the selected icon's program.
+static void AskKill() {
+    if (!SelectionValid() || !g_listView) return; // the icon row has no line for the question
+    PopListAskKill(&g_kill, g_icons[g_sel].pid, g_icons[g_sel].exe, 0);
+    Log(L"kill, process %lu: %s", g_icons[g_sel].pid, g_kill.text.c_str());
+    Layout(); // the question needs the bottom line, also with hints=0
+}
+
+// A key while the question is on show: only Enter and Esc count.
+static void OnKillKey(WPARAM vk, bool repeat) {
+    if (repeat) return;
+    if (vk == VK_RETURN && g_kill.process) {
+        const DWORD pid = g_kill.pid;
+        const std::wstring exe = g_kill.exe;
+        const bool ok = PopListDoKill(&g_kill);
+        Log(L"killed %s, process %lu: %s", exe.c_str(), pid, ok ? L"yes" : L"refused");
+        Layout(); // traycore reports the icon's end
+    } else if (vk == VK_ESCAPE || (vk == VK_RETURN && !g_kill.process)) {
+        Log(L"kill: no");
+        g_kill.clear();
+        Layout();
+    }
+}
+
 static void OnKeyDown(WPARAM vk, LPARAM lp) {
     if (!g_keyMode || g_clickHidden) return; // after a click the list is gone already
     const bool repeat = (lp & 0x40000000) != 0;
     const bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+    if (g_kill.active()) {
+        OnKillKey(vk, repeat);
+        return;
+    }
     switch (vk) {
+    case VK_DELETE:
+        if (shift && !repeat) AskKill();
+        break;
     case VK_LEFT:
     case VK_UP:
         MoveSelection(-1);
@@ -1961,11 +1987,22 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
         g_sel = -1;
         MoveSelection(-1);
         break;
-    case VK_RETURN:
     case VK_SPACE:
+        if (g_find.active()) break; // part of the typed text (OnChar)
+        [[fallthrough]];
+    case VK_RETURN:
         if (!repeat) ClickSelection(shift ? kClickRight : ctrl ? kClickDouble : kClickLeft);
         break;
+    case VK_BACK:
+        PopListBackspace(&g_find);
+        InvalidateRect(g_bar, nullptr, FALSE);
+        break;
     case VK_ESCAPE:
+        if (g_find.active()) { // first the typed text goes, then the list
+            g_find.clear();
+            InvalidateRect(g_bar, nullptr, FALSE);
+            break;
+        }
         if (PopupMode()) HidePopup();
         else ExitKeyMode(true);
         break;
@@ -2069,25 +2106,21 @@ static void Paint(HWND hwnd) {
     FillRect(mem, &rc, back);
     FrameRect(mem, &rc, border);
 
-    // Grip: three dots, in a column left of the icon row or in a row above the list.
-    const int dot = std::max(2, Scale(2));
-    for (int i = -1; i <= 1; ++i) {
-        RECT d;
-        if (g_listView) {
-            const int cx = rc.right / 2 + i * dot * 3, gy = (GripWidth() - dot) / 2 + 1;
-            d = {cx - dot / 2, gy, cx - dot / 2 + dot, gy + dot};
-        } else {
+    if (!g_listView) { // the icon row's grip: three dots at its left edge
+        const int dot = std::max(2, Scale(2));
+        for (int i = -1; i <= 1; ++i) {
             const int cy = rc.bottom / 2 + i * dot * 3, gx = (GripWidth() - dot) / 2 + 1;
-            d = {gx, cy - dot / 2, gx + dot, cy - dot / 2 + dot};
+            const RECT d = {gx, cy - dot / 2, gx + dot, cy - dot / 2 + dot};
+            FillRect(mem, &d, border);
         }
-        FillRect(mem, &d, border);
     }
 
     HGDIOBJ oldFont = nullptr;
     if (g_listView) {
-        EnsureFont();
-        oldFont = SelectObject(mem, g_font);
+        PopListEnsureFonts(&g_fonts, g_dpi);
+        oldFont = SelectObject(mem, g_fonts.rows);
         SetBkMode(mem, TRANSPARENT);
+        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"tray icons");
     }
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const int size = IconSize();
@@ -2102,41 +2135,45 @@ static void Paint(HWND hwnd) {
                    ic.iconRc.top + (ic.iconRc.bottom - ic.iconRc.top - size) / 2, icon, size, size, 0, nullptr,
                    DI_NORMAL);
         if (ic.changed) { // orange dot in the corner of the icon's cell: the picture changed while the list was closed
-            const int d = Scale(6);
+            const int d = Scale(6), right = ic.iconRc.right - Scale(g_listView ? 4 : 1);
             HGDIOBJ oldBrush = SelectObject(mem, changed), oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
-            Ellipse(mem, ic.iconRc.right - d - Scale(1), ic.iconRc.top + Scale(2), ic.iconRc.right - Scale(1) + 1,
+            Ellipse(mem, right - d, ic.iconRc.top + Scale(2), right + 1,
                     ic.iconRc.top + Scale(2) + d + 1);
             SelectObject(mem, oldBrush);
             SelectObject(mem, oldPen);
         }
         if (!g_listView) continue;
 
-        RECT text = {ic.iconRc.right + Scale(4), ic.rc.top, 0, ic.rc.bottom};
+        RECT text = {ListTitleLeft(), ic.rc.top, 0, ic.rc.bottom};
         text.right = text.left + g_titleWidth;
         const std::wstring title = RowTitle(ic), exe = RowExe(ic);
-        SetTextColor(mem, ic.changed ? RGB(240, 150, 40) : RGB(236, 236, 236));
-        DrawTextW(mem, title.c_str(), (int)title.size(), &text, textFlags);
+        const bool dark = g_find.active() && RankOf(ic) < 0; // a text is typed and this row does not have it
+        SetTextColor(mem, dark ? RGB(96, 96, 96) : ic.changed ? RGB(240, 150, 40) : RGB(236, 236, 236));
+        PopListDrawCell(mem, g_fonts, g_find, title, text);
         if (g_exeWidth && !exe.empty()) {
             text.left = text.right + Scale(14);
             text.right = text.left + g_exeWidth;
-            SetTextColor(mem, RGB(150, 150, 150));
-            DrawTextW(mem, exe.c_str(), (int)exe.size(), &text, textFlags);
+            SetTextColor(mem, dark ? RGB(80, 80, 80) : RGB(150, 150, 150));
+            PopListDrawCell(mem, g_fonts, g_find, exe, text);
         }
     }
     if (g_listView && FirstVisible() < 0) {
-        RECT text = {Margin(), GripWidth(), rc.right - Margin(), GripWidth() + CellSize()};
+        RECT text = {Margin(), ListTop(), rc.right - Margin(), ListTop() + CellSize()};
         SetTextColor(mem, RGB(150, 150, 150));
         DrawTextW(mem, EmptyText(), -1, &text, textFlags | DT_CENTER);
     }
-    if (g_listView && !g_hintPlaces.empty()) { // the key hints, under a line
-        const RECT line = {1, g_hintsTop, rc.right - 1, g_hintsTop + 1};
-        FillRect(mem, &line, border);
-        for (const HintPlace& p : g_hintPlaces) {
-            SetTextColor(mem, RGB(196, 196, 196));
-            TextOutW(mem, p.x, p.y, p.hint->keys, (int)wcslen(p.hint->keys));
-            SetTextColor(mem, RGB(134, 134, 134));
-            TextOutW(mem, p.x + p.keysWidth + Scale(5), p.y, p.hint->what, (int)wcslen(p.hint->what));
-        }
+    if (g_listView && (g_hints || g_kill.active())) {
+        const bool typed = g_find.active();
+        std::vector<PopListHint> hints = {{L"\u2191\u2193", typed ? L"next found" : L"select"},
+                                          {L"Enter", L"click"},
+                                          {L"Shift+Enter", L"menu"},
+                                          {L"Ctrl+Enter", L"double click"}};
+        if (!typed) hints.push_back({L"Shift+Del", L"kill"});
+        if (!typed) hints.push_back({L"a-z", L"find"});
+        if (!typed && WindowList()) hints.push_back({L"Tab", L"windows"});
+        hints.push_back({L"Esc", typed ? L"clear" : L"close"});
+        PopListDrawHints(mem, g_fonts, {1, g_hintsTop, rc.right - 1, rc.bottom - 1}, std::move(hints),
+                         SelectionValid() ? PopListFoundText(g_find, RowTitle(g_icons[g_sel]), RowExe(g_icons[g_sel])) : L"", g_kill);
     }
     if (oldFont) SelectObject(mem, oldFont);
 
@@ -2169,6 +2206,7 @@ static void ShowBarMenu(HWND hwnd) {
     else if (!g_hotText.empty()) keys += L"  (hotkey " + g_hotText + L" is in use by another program)";
     AppendMenuW(menu, MF_STRING, kCmdKeys, keys.c_str());
     AppendMenuW(menu, MF_STRING | (g_listView ? MF_CHECKED : 0), kCmdView, L"Vertical list with titles");
+    AppendMenuW(menu, MF_STRING | (g_hints ? MF_CHECKED : 0), kCmdHints, L"Key hints under the list");
     std::wstring popup = L"Show only on the hotkey, centred";
     if (g_popup && !g_hotRegistered) popup += L"  (no working hotkey, so staying visible)";
     AppendMenuW(menu, MF_STRING | (g_popup ? MF_CHECKED : 0), kCmdPopup, popup.c_str());
@@ -2213,6 +2251,11 @@ static void ShowBarMenu(HWND hwnd) {
     if (cmd == kCmdView) {
         g_listView = !g_listView;
         WritePrivateProfileStringW(L"bar", L"view", g_listView ? L"list" : L"bar", g_iniPath.c_str());
+        Layout();
+    }
+    if (cmd == kCmdHints) {
+        g_hints = !g_hints;
+        WritePrivateProfileStringW(L"bar", L"hints", g_hints ? L"1" : L"0", g_iniPath.c_str());
         Layout();
     }
     if (cmd == kCmdPopup) {
@@ -2302,9 +2345,13 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         OnKeyDown(wp, lp);
         return 0;
 
+    case WM_CHAR:
+        OnChar((wchar_t)wp, lp);
+        return 0;
+
     case WM_CONTEXTMENU:
         // Menu key or Shift+F10 (the mouse path never gets here).
-        if (g_keyMode && lp == -1) ClickSelection(kClickRight);
+        if (g_keyMode && lp == -1 && !g_kill.active()) ClickSelection(kClickRight);
         return 0;
 
     case WM_SYSCOMMAND:
@@ -2334,8 +2381,16 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT wr;
             GetWindowRect(hwnd, &wr);
             const int w = wr.right - wr.left, h = wr.bottom - wr.top;
-            g_anchor = {screenPt.x - g_dragOffset.x + w, screenPt.y - g_dragOffset.y + h};
-            SetWindowPos(hwnd, nullptr, g_anchor.x - w, g_anchor.y - h, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            const POINT to = {screenPt.x - g_dragOffset.x, screenPt.y - g_dragOffset.y};
+            if (PopupMode()) { // only until it closes: the saved place is for the always visible bar
+                g_popupLeft = to.x;
+                g_popupTop = to.y;
+                g_popupMoved = true;
+                g_userMoved = true; // the pointer is the user's
+            } else {
+                g_anchor = {to.x + w, to.y + h};
+            }
+            SetWindowPos(hwnd, nullptr, to.x, to.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
         // The popup can open right under a resting mouse pointer. That is not the
@@ -2362,7 +2417,6 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (InGrip(pt)) {
-            if (PopupMode()) return 0; // the popup always opens centred; there is no place to drag it to
             g_dragging = true;
             g_dragOffset = pt;
             SetCapture(hwnd);
@@ -2377,7 +2431,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dragging = false;
             ReleaseCapture();
             Layout(); // brings the bar back if it was dropped off screen
-            SaveAnchor();
+            if (!PopupMode()) SaveAnchor();
             return 0;
         }
         ForwardButton(msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
@@ -2526,8 +2580,7 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
         g_shared = nullptr;
         g_coreMap = nullptr;
         g_core = nullptr;
-        if (g_font) DeleteObject(g_font);
-        g_font = nullptr;
+        PopListFreeFonts(&g_fonts);
         Log(L"exit");
         if (g_log) fclose(g_log);
         g_log = nullptr;

@@ -23,11 +23,24 @@
 //                                  tray icons in its place, when traypop.exe is
 //                                  running (without it: select the next window,
 //                                  Shift+Tab the one before)
-//     Enter or Space               switch to the window (restores it if minimized)
+//     letters, digits              find a window by its title or program: the
+//                                  selection goes to the best row, the others are
+//                                  drawn darker, and Up / Down, Home / End and
+//                                  PgUp / PgDn go from one found row to another.
+//                                  Backspace takes a letter back (poplist.h)
+//     Enter or Space               switch to the window (restores it if minimized);
+//                                  Space in the middle of a typed text is a space
 //     Delete                       close the window; the list stays open
-//     Esc, or the hotkey again     close the list, keyboard back to where it was
+//     Shift+Delete                 kill the window's program, with all its windows,
+//                                  without asking the program: for one that hangs.
+//                                  The bottom line asks first: Enter, or Esc
+//     Esc                          take the typed text away; without one, close the
+//                                  list, keyboard back to where it was
+//     the hotkey again             close the list
 //   A click on a row switches to that window. A minimized window has a grey
 //   title. A blue mark shows the window that had the keyboard.
+//   The title line drags the list; it opens in the middle again the next time. A
+//   right-click on it opens a menu: key hints on or off, exit.
 //   Under the list a line names these keys; [list] hints=0 in taskpop.ini
 //   hides it.
 //
@@ -69,6 +82,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "../common/poplist.h"
 #include "../notepop/notepop.h"
 #include "../traypop/traycore.h"
 
@@ -85,6 +99,7 @@ static const wchar_t kWindowClass[] = L"TaskPopWindow";
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+Q";
 enum { kHotkeyId = 1 };
 enum { kTimerRefresh = 1, kTimerAttention = 2 };
+enum { kCmdHints = 1, kCmdExit = 2 };
 enum : UINT { kMsgShow = WM_APP + 1, kMsgReloadHotkey = WM_APP + 2 };
 
 struct Row { // one open window
@@ -119,12 +134,15 @@ static int g_sel;     // selected row
 static int g_top;     // first row drawn (the list scrolls when it is taller than the monitor allows)
 static int g_visible; // rows drawn
 static bool g_shown;
+static bool g_moved;          // the user dragged the open list: it stays there until it closes
 static bool g_opening;        // taking the keyboard: losing it for a moment does not close the list
 static HWND g_prev;           // the window that had the keyboard when the list opened
 static RECT g_area;           // work area of the monitor the list is on
 static UINT g_dpi = 96;
-static HFONT g_font;          // made for g_dpi
+static PopListFonts g_fonts;  // made for g_dpi
 static int g_titleWidth, g_exeWidth;
+static PopListFind g_find;    // what was typed to find a window
+static PopListKill g_kill;    // the question whether to kill a program
 static UINT g_hotMods, g_hotVk;
 static bool g_hotRegistered;
 static std::wstring g_hotText;
@@ -146,8 +164,10 @@ static void Log(const wchar_t* fmt, ...) {
 
 static int Scale(int v) { return MulDiv(v, (int)g_dpi, 96); }
 static int IconSize() { return GetSystemMetricsForDpi(SM_CXSMICON, g_dpi); }
-static int RowHeight() { return IconSize() + Scale(10); }
+static int RowHeight() { return IconSize() + Scale(14); }
 static int Margin() { return Scale(4); }
+static int TitleHeight() { return PopListTitleHeight(g_fonts); } // Layout() has made the fonts
+static int ListTop() { return TitleHeight() + Margin(); }        // where the first row starts
 static int IconLeft() { return Scale(13); } // from the row's left edge; the mark sits in this space
 
 // ---------------------------------------------------------------------------
@@ -411,84 +431,23 @@ static bool Refresh() {
 // Layout
 // ---------------------------------------------------------------------------
 
-static void EnsureFont() {
-    static UINT fontDpi = 0;
-    if (g_font && fontDpi == g_dpi) return;
-    if (g_font) DeleteObject(g_font);
-    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, g_dpi);
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    fontDpi = g_dpi;
-}
-
-static void MeasureColumns() {
-    EnsureFont();
+static void MeasureColumns(int width) {
+    PopListEnsureFonts(&g_fonts, g_dpi);
     HDC dc = GetDC(g_wnd);
-    HGDIOBJ old = SelectObject(dc, g_font);
-    int title = 0, exe = 0;
-    for (const Row& row : g_rows) {
-        SIZE size;
-        if (GetTextExtentPoint32W(dc, row.title.c_str(), (int)row.title.size(), &size)) title = std::max(title, (int)size.cx);
-        if (!row.exe.empty() && GetTextExtentPoint32W(dc, row.exe.c_str(), (int)row.exe.size(), &size))
-            exe = std::max(exe, (int)size.cx);
-    }
+    HGDIOBJ old = SelectObject(dc, g_fonts.rows);
+    int exe = 0;
+    for (const Row& row : g_rows) exe = std::max(exe, PopListTextWidth(dc, row.exe.c_str(), row.exe.size()));
     SelectObject(dc, old);
     ReleaseDC(g_wnd, dc);
-    g_titleWidth = std::min(std::max(title + Scale(2), Scale(160)), Scale(520)); // long titles are cut with "..."
-    g_exeWidth = std::min(exe + Scale(2), Scale(200));
+    g_exeWidth = std::min(exe + Scale(2), width / 4);
+    // The title has the rest; a longer one is cut with "...".
+    g_titleWidth = std::max(1, width - 2 * Margin() - IconLeft() - IconSize() - 2 * Scale(8) - Scale(14) - g_exeWidth);
 }
 
-// Key hints: a line or two under the list that name the keys.
-struct Hint {
-    const wchar_t* keys; // "Del"
-    const wchar_t* what; // "close window"
-};
-struct HintPlace { // where Layout() put a hint, in client coordinates
-    const Hint* hint;
-    int x, y, keysWidth;
-};
-static const Hint kHints[] = {
-    {L"\u2191\u2193", L"select"}, {L"Enter", L"switch"}, {L"Del", L"close window"}, {L"Tab", L"tray icons"}, {L"Esc", L"close"},
-};
-static std::vector<HintPlace> g_hintPlaces;
-static int g_hintsTop; // y of the line above the hints
+static int g_hintsTop; // y of the line of key hints
 
 // traypop's window, when traypop.exe is running: Tab goes to its list.
 static HWND TrayList() { return FindWindowW(L"TrayPopWindow", nullptr); }
-
-// Puts the hints in lines, as many to a line as "width" holds, and returns the
-// height they take (0 when they are switched off). "width" grows when a single
-// hint is wider than it. The y of each place counts from the top of the hints;
-// Layout() moves them under the rows.
-static int PlaceHints(int* width) {
-    g_hintPlaces.clear();
-    if (!g_hints) return 0;
-    const bool tray = TrayList() != nullptr;
-    EnsureFont();
-    HDC dc = GetDC(g_wnd);
-    HGDIOBJ old = SelectObject(dc, g_font);
-    TEXTMETRICW tm = {};
-    GetTextMetricsW(dc, &tm);
-    const int pad = Scale(8), between = Scale(14), keyGap = Scale(5), lineHeight = tm.tmHeight + Scale(3);
-    int x = pad, y = Scale(5);
-    for (const Hint& hint : kHints) {
-        if (!tray && wcscmp(hint.keys, L"Tab") == 0) continue; // nothing to switch to
-        SIZE keys = {}, what = {};
-        GetTextExtentPoint32W(dc, hint.keys, (int)wcslen(hint.keys), &keys);
-        GetTextExtentPoint32W(dc, hint.what, (int)wcslen(hint.what), &what);
-        const int w = keys.cx + keyGap + what.cx;
-        *width = std::max<int>(*width, w + 2 * pad);
-        if (x > pad && x + w > *width - pad) {
-            x = pad;
-            y += lineHeight;
-        }
-        g_hintPlaces.push_back({&hint, x, y, (int)keys.cx});
-        x += w + between;
-    }
-    SelectObject(dc, old);
-    ReleaseDC(g_wnd, dc);
-    return y + lineHeight + Scale(3);
-}
 
 static void KeepSelectionVisible() {
     const int count = (int)g_rows.size();
@@ -500,28 +459,28 @@ static void KeepSelectionVisible() {
 
 // Sizes the window for the current rows and centres it on the monitor.
 static void Layout() {
-    MeasureColumns();
     const int rowHeight = RowHeight();
     const int areaWidth = g_area.right - g_area.left, areaHeight = g_area.bottom - g_area.top;
-    int width = Margin() + IconLeft() + IconSize() + Scale(8) + g_titleWidth + (g_exeWidth ? Scale(14) + g_exeWidth : 0) +
-                Scale(8) + Margin();
-    const int hintsHeight = PlaceHints(&width);
-    const int maxRows = std::max(1, (areaHeight * 8 / 10 - 2 * Margin() - hintsHeight) / rowHeight);
+    const int width = PopListWidth(areaWidth, g_dpi);
+    MeasureColumns(width);
+    const int hintsHeight = g_hints || g_kill.active() ? PopListHintsHeight(g_fonts) : 0;
+    const int maxRows = std::max(1, (areaHeight * 8 / 10 - ListTop() - Margin() - hintsHeight) / rowHeight);
     g_visible = std::min((int)g_rows.size(), maxRows);
     KeepSelectionVisible();
 
-    g_hintsTop = 2 * Margin() + std::max(1, g_visible) * rowHeight;
-    for (HintPlace& place : g_hintPlaces) place.y += g_hintsTop;
+    g_hintsTop = ListTop() + Margin() + std::max(1, g_visible) * rowHeight;
     const int height = g_hintsTop + hintsHeight;
-    SetWindowPos(g_wnd, HWND_TOPMOST, g_area.left + (areaWidth - width) / 2, g_area.top + (areaHeight - height) / 2, width,
-                 height, SWP_NOACTIVATE | (g_shown ? SWP_SHOWWINDOW : 0));
+    POINT at = {g_area.left + (areaWidth - width) / 2, g_area.top + (areaHeight - height) / 2};
+    RECT now;
+    if (g_moved && GetWindowRect(g_wnd, &now)) at = {now.left, now.top};
+    SetWindowPos(g_wnd, HWND_TOPMOST, at.x, at.y, width, height, SWP_NOACTIVATE | (g_shown ? SWP_SHOWWINDOW : 0));
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
 static RECT RowRect(int index) {
     RECT client;
     GetClientRect(g_wnd, &client);
-    RECT rc = {Margin(), Margin() + (index - g_top) * RowHeight(), client.right - Margin(), 0};
+    RECT rc = {Margin(), ListTop() + (index - g_top) * RowHeight(), client.right - Margin(), 0};
     rc.bottom = rc.top + RowHeight();
     return rc;
 }
@@ -582,6 +541,8 @@ static void HideList(bool giveBack) {
         SetForegroundWindow(g_prev);
     ShowWindow(g_wnd, SW_HIDE);
     FreeRows();
+    g_find.clear();
+    g_kill.clear();
     Log(L"closed, keyboard %s", giveBack ? L"given back" : L"left where it is");
 }
 
@@ -616,6 +577,7 @@ static void ShowList() {
     if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) g_dpi = dpiX;
 
     FreeRows();
+    g_find.clear();
     Refresh();
     // The first row is normally the window in use. Start on the one used before
     // it, which is where a switch most often goes.
@@ -627,6 +589,7 @@ static void ShowList() {
     }
     g_top = 0;
 
+    g_moved = false;
     g_shown = true;
     g_opening = true;
     Layout();
@@ -683,13 +646,80 @@ static void CloseWindowOf(int index) {
     if (!sent) MessageBeep(MB_ICONWARNING);
 }
 
+static int RankOf(const Row& row) { return PopListRank(g_find, row.title, row.exe); }
+
+// With a text typed: selects the next found row in the direction of "delta", or
+// the last one that way when the step is longer than one row. False: none is
+// left (its window was closed), so that the selection moves as without a text.
+static bool MoveToFound(int delta, bool wrap) {
+    const int count = (int)g_rows.size(), dir = delta > 0 ? 1 : -1;
+    bool any = false;
+    for (const Row& row : g_rows) any = any || RankOf(row) >= 0;
+    if (!any) return false;
+    int target = g_sel;
+    if (delta == 1 || delta == -1) {
+        for (int step = 1; step <= count; ++step) {
+            const int i = g_sel + dir * step;
+            if (!wrap && (i < 0 || i >= count)) break;
+            target = ((i % count) + count) % count;
+            if (RankOf(g_rows[target]) >= 0) break;
+            target = g_sel;
+        }
+    } else {
+        for (target = dir > 0 ? count - 1 : 0; RankOf(g_rows[target]) < 0; target -= dir) {
+        }
+    }
+    g_sel = target;
+    KeepSelectionVisible();
+    InvalidateRect(g_wnd, nullptr, FALSE);
+    LogSelection();
+    return true;
+}
+
 static void MoveSelection(int delta, bool wrap) {
+    if (g_kill.active()) return; // the question is about the selected row
     const int count = (int)g_rows.size();
     if (!count) return;
+    if (g_find.active() && MoveToFound(delta, wrap)) return;
     int sel = g_sel + delta;
     if (wrap) sel = (sel % count + count) % count;
     g_sel = std::min(std::max(sel, 0), count - 1);
     KeepSelectionVisible();
+    InvalidateRect(g_wnd, nullptr, FALSE);
+    LogSelection();
+}
+
+// Selects the row the typed text fits best. Among equals the window in use comes
+// last (the user is there already), and a selected row stays selected. False: no
+// row has the text.
+static bool SelectFound() {
+    int best = -1, bestRank = INT_MAX;
+    for (int i = 0; i < (int)g_rows.size(); ++i) {
+        const int fits = RankOf(g_rows[i]);
+        if (fits < 0) continue;
+        const int rank = fits * 4 + (g_rows[i].hwnd == g_prev ? 2 : 0) + (i == g_sel ? 0 : 1);
+        if (rank < bestRank) {
+            best = i;
+            bestRank = rank;
+        }
+    }
+    if (best < 0) return false;
+    g_sel = best;
+    KeepSelectionVisible();
+    return true;
+}
+
+// A typed character: find a window. One that would leave no row is not taken.
+static void OnChar(wchar_t ch, LPARAM lp) {
+    if (!g_shown || g_kill.active()) return;
+    PopListFind before = g_find;
+    if (!PopListTyped(&g_find, ch, lp)) return;
+    if (!SelectFound()) {
+        Log(L"find: nothing has \"%s\"", g_find.readings[0].text.c_str());
+        g_find = std::move(before);
+        return;
+    }
+    Log(L"find \"%s\"", g_find.readings[0].text.c_str());
     InvalidateRect(g_wnd, nullptr, FALSE);
     LogSelection();
 }
@@ -706,9 +736,39 @@ static void SwitchToTrayList() {
     PostMessageW(tray, g_msgOpenTray, 0, 0);
 }
 
+// Shift+Delete: asks whether to kill the row's program.
+static void AskKill(int index) {
+    if (index < 0 || index >= (int)g_rows.size()) return;
+    const DWORD pid = g_rows[index].pid;
+    const int windows = (int)std::count_if(g_rows.begin(), g_rows.end(), [pid](const Row& r) { return r.pid == pid; });
+    PopListAskKill(&g_kill, pid, g_rows[index].exe, windows);
+    Log(L"kill, process %lu: %s", pid, g_kill.text.c_str());
+    Layout(); // the question needs the bottom line, also with hints=0
+}
+
+// A key while the question is on show: only Enter and Esc count.
+static void OnKillKey(WPARAM vk, bool repeat) {
+    if (repeat) return;
+    if (vk == VK_RETURN && g_kill.process) {
+        const DWORD pid = g_kill.pid;
+        const std::wstring exe = g_kill.exe;
+        const bool ok = PopListDoKill(&g_kill);
+        Log(L"killed %s, process %lu: %s", exe.c_str(), pid, ok ? L"yes" : L"refused");
+        Layout(); // the list re-reads the windows by itself
+    } else if (vk == VK_ESCAPE || (vk == VK_RETURN && !g_kill.process)) {
+        Log(L"kill: no");
+        g_kill.clear();
+        Layout();
+    }
+}
+
 static void OnKeyDown(WPARAM vk, LPARAM lp) {
     const bool shift = GetKeyState(VK_SHIFT) < 0;
     const bool repeat = (lp & 0x40000000) != 0;
+    if (g_kill.active()) {
+        OnKillKey(vk, repeat);
+        return;
+    }
     switch (vk) {
     case VK_UP: MoveSelection(-1, true); break;
     case VK_DOWN: MoveSelection(1, true); break;
@@ -722,10 +782,27 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
     case VK_NEXT: MoveSelection(std::max(1, g_visible - 1), false); break;
     case VK_HOME: MoveSelection(-(int)g_rows.size(), false); break;
     case VK_END: MoveSelection((int)g_rows.size(), false); break;
-    case VK_RETURN:
-    case VK_SPACE: SwitchTo(g_sel); break;
-    case VK_DELETE: CloseWindowOf(g_sel); break;
-    case VK_ESCAPE: HideList(true); break;
+    case VK_SPACE:
+        if (g_find.active()) break; // part of the typed text (OnChar)
+        SwitchTo(g_sel);
+        break;
+    case VK_RETURN: SwitchTo(g_sel); break;
+    case VK_BACK:
+        PopListBackspace(&g_find);
+        InvalidateRect(g_wnd, nullptr, FALSE);
+        break;
+    case VK_DELETE:
+        if (shift && !repeat) AskKill(g_sel);
+        else if (!shift) CloseWindowOf(g_sel);
+        break;
+    case VK_ESCAPE:
+        if (!g_find.active()) {
+            HideList(true);
+            break;
+        }
+        g_find.clear();
+        InvalidateRect(g_wnd, nullptr, FALSE);
+        break;
     }
 }
 
@@ -831,9 +908,10 @@ static void Paint(HWND hwnd) {
     FillRect(mem, &rc, back);
     FrameRect(mem, &rc, border);
 
-    EnsureFont();
-    HGDIOBJ oldFont = SelectObject(mem, g_font);
+    PopListEnsureFonts(&g_fonts, g_dpi);
+    HGDIOBJ oldFont = SelectObject(mem, g_fonts.rows);
     SetBkMode(mem, TRANSPARENT);
+    PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"taskpop", L"windows");
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const int size = IconSize();
     for (int i = g_top; i < (int)g_rows.size() && i < g_top + g_visible; ++i) {
@@ -884,30 +962,35 @@ static void Paint(HWND hwnd) {
                 text.right = at.left - Scale(8);
             }
         }
-        SetTextColor(mem, row.attention ? RGB(240, 150, 40) : row.minimized ? RGB(150, 150, 150) : RGB(236, 236, 236));
-        DrawTextW(mem, row.title.c_str(), (int)row.title.size(), &text, textFlags);
+        const bool dark = g_find.active() && RankOf(row) < 0; // a text is typed and this row does not have it
+        SetTextColor(mem, dark            ? RGB(96, 96, 96)
+                          : row.attention ? RGB(240, 150, 40)
+                          : row.minimized ? RGB(150, 150, 150)
+                                          : RGB(236, 236, 236));
+        PopListDrawCell(mem, g_fonts, g_find, row.title, text);
         text.right = text.left + g_titleWidth;
         if (g_exeWidth && !row.exe.empty()) {
             text.left = text.right + Scale(14);
             text.right = text.left + g_exeWidth;
-            SetTextColor(mem, RGB(150, 150, 150));
-            DrawTextW(mem, row.exe.c_str(), (int)row.exe.size(), &text, textFlags);
+            SetTextColor(mem, dark ? RGB(80, 80, 80) : RGB(150, 150, 150));
+            PopListDrawCell(mem, g_fonts, g_find, row.exe, text);
         }
     }
     if (g_rows.empty()) {
-        RECT text = {Margin(), Margin(), rc.right - Margin(), Margin() + RowHeight()};
+        RECT text = {Margin(), ListTop(), rc.right - Margin(), ListTop() + RowHeight()};
         SetTextColor(mem, RGB(150, 150, 150));
         DrawTextW(mem, L"No windows", -1, &text, textFlags | DT_CENTER);
     }
-    if (!g_hintPlaces.empty()) { // the key hints, under a line
-        const RECT line = {1, g_hintsTop, rc.right - 1, g_hintsTop + 1};
-        FillRect(mem, &line, border);
-        for (const HintPlace& p : g_hintPlaces) {
-            SetTextColor(mem, RGB(196, 196, 196));
-            TextOutW(mem, p.x, p.y, p.hint->keys, (int)wcslen(p.hint->keys));
-            SetTextColor(mem, RGB(134, 134, 134));
-            TextOutW(mem, p.x + p.keysWidth + Scale(5), p.y, p.hint->what, (int)wcslen(p.hint->what));
-        }
+    if (g_hints || g_kill.active()) {
+        const bool typed = g_find.active();
+        std::vector<PopListHint> hints = {{L"\u2191\u2193", typed ? L"next found" : L"select"}, {L"Enter", L"switch"}, {L"Del", L"close window"}};
+        hints.push_back({L"Shift+Del", L"kill"});
+        if (!typed) hints.push_back({L"a-z", L"find"});
+        if (!typed && TrayList()) hints.push_back({L"Tab", L"tray icons"});
+        hints.push_back({L"Esc", typed ? L"clear" : L"close"});
+        const bool valid = g_sel >= 0 && g_sel < (int)g_rows.size();
+        PopListDrawHints(mem, g_fonts, {1, g_hintsTop, rc.right - 1, rc.bottom - 1}, std::move(hints),
+                         valid ? PopListFoundText(g_find, g_rows[g_sel].title, g_rows[g_sel].exe) : L"", g_kill);
     }
     SelectObject(mem, oldFont);
 
@@ -922,6 +1005,24 @@ static void Paint(HWND hwnd) {
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+}
+
+// The menu of the title line.
+static void ShowTitleMenu() {
+    POINT pt;
+    GetCursorPos(&pt);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (g_hints ? MF_CHECKED : 0), kCmdHints, L"Key hints under the list");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
+    const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_wnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == kCmdHints) {
+        g_hints = !g_hints;
+        WritePrivateProfileStringW(L"list", L"hints", g_hints ? L"1" : L"0", g_iniPath.c_str());
+        if (g_shown) Layout();
+    }
+    if (cmd == kCmdExit) PostMessageW(g_wnd, WM_CLOSE, 0, 0);
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -967,12 +1068,28 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         OnKeyDown(wp, lp);
         return 0;
+    case WM_CHAR:
+        OnChar((wchar_t)wp, lp);
+        return 0;
     case WM_LBUTTONDOWN: {
         const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        if (pt.y < TitleHeight()) {
+            // Windows does the dragging. The title is not made a caption (HTCAPTION): tools
+            // that act on clicks on any window's caption would take the right-click.
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
+            return 0;
+        }
         const int row = HitTest(pt);
         if (row >= 0) SwitchTo(row);
         return 0;
     }
+    case WM_RBUTTONUP:
+        if ((short)HIWORD(lp) < TitleHeight()) ShowTitleMenu();
+        return 0;
+    case WM_ENTERSIZEMOVE:
+        g_moved = true;
+        return 0;
     case WM_MOUSEWHEEL:
         MoveSelection(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1, false);
         return 0;
@@ -1073,8 +1190,7 @@ static int Run(HINSTANCE inst, const Options& opt) {
         if (g_wnd && IsWindow(g_wnd)) DestroyWindow(g_wnd);
         g_wnd = nullptr;
         FreeRows();
-        if (g_font) DeleteObject(g_font);
-        g_font = nullptr;
+        PopListFreeFonts(&g_fonts);
         Log(L"exit");
         if (g_log) fclose(g_log);
         g_log = nullptr;

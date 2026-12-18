@@ -4,8 +4,8 @@
 
 Small tools for using Windows with Explorer's taskbar hidden. Each tool
 replaces one thing the taskbar did, is opened with a hotkey, and is driven
-with the keyboard. Plain Win32 C++, one source file per program, no
-dependencies.
+with the keyboard. Plain Win32 C++, one source file per program (what the two
+lists share is in [common/poplist.h](common/poplist.h)), no dependencies.
 
 **This is a collection of proofs of concept.** Each feature is tried out as its
 own small program, to find out whether it can be rebuilt outside Explorer with
@@ -335,11 +335,73 @@ program first saves a setting).
 | Enter or Space | Left click |
 | Shift+Enter or the Menu key | Right click (the icon's menu) |
 | Ctrl+Enter | Double click |
+| Shift+Delete | Kill the icon's program, see [Killing a program](#killing-a-program) |
+| Letters, digits | Find an icon, see [Finding a row by typing](#finding-a-row-by-typing) |
 | Tab | Close the list and open the window list (`taskpop`) in its place; without `taskpop` running, select the next icon |
-| Esc | Close the list, give the keyboard back |
+| Esc | Take the typed text away; without one, close the list and give the keyboard back |
 
-A few lines under the list name these keys. `hints=0` under `[bar]` in the ini
-hides them.
+A line under the list names these keys. `hints=0` under `[bar]` in the ini
+hides it.
+
+### Finding a row by typing
+
+This works the same in both lists. Typing selects the first row that has the
+text in its title or program name, in any case; a row where the text begins a
+word comes before one where it is inside a word. The rows stay where they are:
+the found text gets a blue band, the rows without it are drawn darker, and Up /
+Down, Home / End go from one found row to another. The bottom line shows what
+was typed. A letter that would leave no row is not taken. Backspace takes the
+last letter back, Esc all of them. Space is a space once something is typed;
+before that it does the same as Enter.
+
+In the window list the window you came from is chosen last, so in a browser
+window the browser's name finds its other window.
+
+The keys also count as what they type in the other installed keyboard layouts:
+with a Russian layout switched on, the keys C H R O M E still find "Chrome".
+
+### Killing a program
+
+Shift+Delete in either list is for a program that hangs. The bottom line asks
+first and names the program, and in the window list how many of its windows go
+with it. Enter kills it, Esc does not. The program is not asked: it stops at
+once and cannot save anything. The list stays open and the row goes away by
+itself. Delete without Shift, in the window list, still closes one window the
+ordinary way.
+
+Only the process that owns the window or the icon is ended, not helpers it
+started. A program that runs as administrator or as the system (the NVIDIA
+icon) cannot be ended from here; the line says so. A service may start its
+program again. For `explorer.exe` the line warns that it is also the desktop
+and the taskbar.
+
+Checked with a script that killed two test programs of its own, one from each
+list: the question, Esc, Enter, the refusal for the NVIDIA icon, and the
+warning for Explorer (answered with Esc). Not checked: a program that really
+hangs, and a store app.
+
+**Dead icons in Explorer's own tray.** The old problem, where the icon of a
+killed program stays until the mouse passes over it, does not happen on
+Windows 11 build 26300: Explorer removed the icon within 50 ms of the
+kill, with nothing sent to it. One case is left: a program that destroys
+its icon's window without removing the icon, and keeps running. Explorer keeps
+that icon until the program ends (`traycore` drops it within half a second).
+Sending Explorer the delete message for it does not help, it refuses it for a
+window that is gone. So `traycore` does nothing about Explorer's dead icons.
+
+### The look of the lists
+
+Both lists are 960 pixels wide at 100 % scaling (less on a narrow monitor) and
+use a fixed-width font: Cascadia Mono, or Consolas where that is missing. The
+line at the top names the tool. The mouse drags the list by it; the list stays
+there until it closes and opens in the middle again the next time. A
+right-click on it opens the tool's menu (`taskpop`: key hints on or off, Exit).
+
+Checked with a script that posts the characters to both lists: the width, the
+found rows, a refused letter, Esc, and the keys of "claude" typed with a
+Cyrillic layout on. A second one dragged both lists by the title with the mouse and
+opened their menus. Not checked: other scalings than 100 %, a narrow monitor,
+and the row of icons (`view=bar`), where typing only moves the selection.
 
 A keyboard click moves the mouse pointer onto the icon, because many programs
 open their menu at the pointer, unless that click was seen not to need it.
@@ -442,8 +504,8 @@ Selecting a row does not move the mouse pointer; only a click does.
 
 Esc and the hotkey do not move the pointer.
 
-The mouse works too. Right-click the grip (the dotted strip above the list)
-for the list's own menu: keyboard mode, the view, "Show only on the hotkey",
+The mouse works too. Right-click the title line for the list's own menu:
+keyboard mode, the view, key hints on or off, "Show only on the hotkey",
 "Reload icons", "Not listed", Exit.
 
 ### Icons that changed
@@ -756,10 +818,12 @@ by hand, or add your own shortcut. To end it:
 | Win+Shift+Q | Open the list on the active monitor; press again to close |
 | Up / Down | Select a window (wraps around) |
 | Home / End, PgUp / PgDn | First / last, one page |
+| Letters, digits | Find a window, see [Finding a row by typing](#finding-a-row-by-typing) |
 | Enter or Space | Switch to the window (restores it if it is minimized) |
 | Delete | Close the window; the list stays open |
+| Shift+Delete | Kill the window's program, see [Killing a program](#killing-a-program) |
 | Tab | Close the list and open the tray list (`traypop`) in its place; without `traypop` running, select the next window (Shift+Tab the one before) |
-| Esc | Close the list, give the keyboard back |
+| Esc | Take the typed text away; without one, close the list and give the keyboard back |
 
 A line under the list names these keys; `hints=0` under `[list]` in
 `taskpop.ini` hides it.
@@ -803,9 +867,9 @@ taskpop.exe --list FILE     write the windows the list would show to FILE
 ## The program behind a window or an icon
 
 Both parts know, for every row, the process id and the full path of the
-program file. Nothing uses this yet; it is there for later features (for
-example showing a program's windows next to its tray icon, or starting it
-again).
+program file. [Killing a program](#killing-a-program) uses the process id; the
+rest is there for later features (for example showing a program's windows next
+to its tray icon, or starting it again).
 
 - **Tasks:** `taskpop` keeps both with each row and writes them to `--list`
   and to the log. For a store app it is the app's own process, not the
