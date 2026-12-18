@@ -1,8 +1,11 @@
 # noexplorer
 
+[![Build noexplorer](https://github.com/joye-ramone/noexplorer/actions/workflows/build.yml/badge.svg)](https://github.com/joye-ramone/noexplorer/actions/workflows/build.yml)
+
 Small tools for using Windows with Explorer's taskbar hidden. Each tool
 replaces one thing the taskbar did, is opened with a hotkey, and is driven
-with the keyboard.
+with the keyboard. Plain Win32 C++, one source file per program, no
+dependencies.
 
 **This is a collection of proofs of concept.** Each feature is tried out as its
 own small program, to find out whether it can be rebuilt outside Explorer with
@@ -13,7 +16,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 | Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [tray](tray) | Works, see below |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
 | Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
-| File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works in a test program, not yet tried in Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
+| File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works, in daily use through Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
 
 Each part has its own folder with its own sources and `build.bat`. Commands in
 this file are run from the repository's top folder.
@@ -26,9 +29,34 @@ The hotkeys, as they come:
 | Win+Shift+Q | `taskpop.exe` | Opens the list of open windows |
 | Win+Shift+G | `notepop.exe` | Chooses the newest notice |
 
-Each can be changed with the program's `--hotkey` option. On this machine all
-four programs are in `F:\tools\trayhost`; only `traycore.exe` starts at logon,
-the others are started by hand (see [Install](#install)).
+Each can be changed with the program's `--hotkey` option. Tab in either list
+switches to the other one. All four programs go into one folder; only
+`traycore.exe` starts at logon, the others are started by hand (see
+[Install](#install)).
+
+## Download
+
+Each release on the [Releases](https://github.com/joye-ramone/noexplorer/releases)
+page has `noexplorer-windows-x64.zip`: the four programs, the two headers for
+other tools (`traycore.h`, `notepop.h`), the Windhawk mod's source, this file
+and the license. Unpack it into a folder of your choice and follow
+[Install](#install) from step 2. The programs are 64-bit and need Windows 10
+or 11; they are not signed.
+
+A release is made by pushing a tag that starts with `v` (for example
+`v0.1.0`): the [build workflow](.github/workflows/build.yml) builds every part
+with Visual Studio on GitHub's Windows runner and attaches the zip. Every push
+to `main` builds too, and keeps the programs as a workflow artifact.
+
+## Build everything
+
+Needs Visual Studio with the C++ desktop tools (x64). No other dependencies.
+
+```powershell
+cmd /c build.bat
+```
+
+This runs the `build.bat` of each part, the same way the build workflow does.
 
 The parts are separate programs on purpose. While these are experiments, one
 program per feature keeps each one small, clear, and replaceable without
@@ -162,14 +190,16 @@ close it first with `.\tray\traycore.exe --exit`.
 
 ## Install
 
-The programs can live in any folder. This machine uses `F:\tools\trayhost`;
-change `$dir` below for another place. No administrator rights are needed.
+The programs can live in any folder; the commands below use
+`C:\Tools\noexplorer`, change `$dir` for another place. No administrator
+rights are needed.
 
-1. Copy the programs. If an older copy is running, close it first, because a
-   running program's file cannot be replaced:
+1. Copy the programs (with a release zip: unpack it into `$dir` instead). If
+   an older copy is running, close it first, because a running program's file
+   cannot be replaced:
 
    ```powershell
-   $dir = 'F:\tools\trayhost'
+   $dir = 'C:\Tools\noexplorer'
    New-Item -ItemType Directory -Force $dir | Out-Null
    if (Test-Path "$dir\trayhost.exe") { & "$dir\trayhost.exe" --exit }
    if (Test-Path "$dir\traycore.exe") { & "$dir\traycore.exe" --exit }
@@ -182,7 +212,7 @@ change `$dir` below for another place. No administrator rights are needed.
    key, and the recorder should be there before the other tray programs:
 
    ```powershell
-   $dir = 'F:\tools\trayhost'
+   $dir = 'C:\Tools\noexplorer'
    $me = "$env:USERDOMAIN\$env:USERNAME"
    $action = New-ScheduledTaskAction -Execute "$dir\traycore.exe" -WorkingDirectory $dir
    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
@@ -207,7 +237,7 @@ change `$dir` below for another place. No administrator rights are needed.
    your own shortcut:
 
    ```powershell
-   F:\tools\trayhost\trayhost.exe
+   C:\Tools\noexplorer\trayhost.exe
    ```
 
    Nothing appears: the list stays hidden until the hotkey (Win+Shift+B).
@@ -222,7 +252,7 @@ running copies first, then copy and start them; notepop first, so that it is
 there when the others have something to say:
 
 ```powershell
-$dir = 'F:\tools\trayhost'
+$dir = 'C:\Tools\noexplorer'
 if (Test-Path "$dir\taskpop.exe") { & "$dir\taskpop.exe" --exit }
 if (Test-Path "$dir\notepop.exe") { & "$dir\notepop.exe" --exit }
 Start-Sleep -Seconds 1
@@ -247,19 +277,19 @@ Get-ScheduledTaskInfo -TaskName 'TrayCore'
 ### Remove
 
 ```powershell
-F:\tools\trayhost\trayhost.exe --exit
+C:\Tools\noexplorer\trayhost.exe --exit
 ```
 
 ```powershell
-F:\tools\trayhost\taskpop.exe --exit
+C:\Tools\noexplorer\taskpop.exe --exit
 ```
 
 ```powershell
-F:\tools\trayhost\notepop.exe --exit
+C:\Tools\noexplorer\notepop.exe --exit
 ```
 
 ```powershell
-F:\tools\trayhost\traycore.exe --exit
+C:\Tools\noexplorer\traycore.exe --exit
 ```
 
 ```powershell
@@ -491,12 +521,21 @@ default picture, a blue "i". Now `trayhost` hands over a copy of its own, and
 `notepop` keeps the picture it has when a copy fails. A script that sends each
 new picture twice lost 6 of 60 before and none of 180 after.
 
+The keyboard additions were checked with short scripts that post key presses
+to the list (Shift as key state, not a real key): Shift+arrow moves the
+pointer one row at a time and the tooltip is on screen within about 0.1 s,
+releasing Shift puts the pointer back, Esc puts it back only when the mouse
+was not moved meanwhile, Tab goes over to `taskpop` and back with the keyboard
+following, and the key hints are drawn under both lists. The real keyboard,
+a held-down Tab and `hints=0` were not tried by a script.
+
 Not checked yet:
 
 - **A real logon.** Whether the task starts the recorder early enough to hear
   every program register its icon. Programs that register earlier and do not
   answer `TaskbarCreated` end up under "Not usable" (on this machine: Windows
-  Security) or are missing (NVIDIA).
+  Security) or are missing (NVIDIA). Restarting `traycore` by hand has the
+  same effect until the next logon.
 - **Programs running as administrator.** Windows restricts messages from a
   normal program to an elevated one, so clicks on their icons may not arrive.
 
@@ -938,12 +977,14 @@ Checked on Windows 11 build 26300 with `dlgtest.exe`:
 - with "Also the older dialog" off, kind 3 is left alone
 - the mod file compiles with Windhawk's compiler (64-bit and 32-bit)
 
+Then loaded through Windhawk (Create a New Mod, Compile) and in daily use:
+Windhawk builds it for 64-bit and 32-bit programs, and AkelPad's own Open and
+Save As dialogs (kind 3, 64-bit) open at the fixed size with the fixed
+columns. It runs next to the Windhawk mod "Modernize Folder Picker Dialog".
+
 Not checked:
 
-- the mod loaded by Windhawk into real programs. The test program learns about
-  new windows in another way than the mod does (see the comment in
-  `dlgtest.cpp`), so the hook itself has not run yet
-- AkelPad, store apps, 32-bit programs, a monitor with other scaling
+- store apps, a real 32-bit program, a monitor with other scaling
 - switching the mod off while a dialog is open
 
 ## Limits of the mod
@@ -964,3 +1005,7 @@ Not checked:
 | [file-dialog-fixed-view.wh.cpp](filedlg/file-dialog-fixed-view.wh.cpp) | The mod |
 | [dlgtest.cpp](filedlg/dlgtest.cpp) | The test program |
 | [build.bat](filedlg/build.bat) | Builds the test program, compile-checks the mod |
+
+# License
+
+[MIT](LICENSE).

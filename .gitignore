@@ -7,3 +7,8 @@
 # Made while running: each program's saved settings, and logs
 *.ini
 *.log
+
+# Release packaging (the build workflow makes them)
+dist/
+*.zip
+.vs/

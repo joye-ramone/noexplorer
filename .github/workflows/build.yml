@@ -1,0 +1,53 @@
+name: Build noexplorer (Windows x64)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Each part's build.bat finds Visual Studio itself (vswhere + vcvars64).
+      - name: Build all parts
+        shell: cmd
+        run: call build.bat
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $dir = 'dist/noexplorer'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item tray/traycore.exe, tray/trayhost.exe, tray/traycore.h, `
+                    taskpop/taskpop.exe, `
+                    notepop/notepop.exe, notepop/notepop.h, `
+                    filedlg/file-dialog-fixed-view.wh.cpp, `
+                    README.md, LICENSE $dir
+          Compress-Archive -Path "$dir/*" -DestinationPath noexplorer-windows-x64.zip -Force
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noexplorer-windows-x64
+          path: dist/noexplorer
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag noexplorer-windows-x64.zip `
+            --title "noexplorer $tag" `
+            --prerelease `
+            --generate-notes
