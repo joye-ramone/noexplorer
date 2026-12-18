@@ -17,13 +17,19 @@
 //   The hotkey opens the list in the middle of the monitor of the active
 //   window, with the keyboard. It closes by itself when another window gets
 //   the keyboard.
-//     Up / Down, Tab / Shift+Tab   select a window (wraps around)
+//     Up / Down                    select a window (wraps around)
 //     Home / End, PgUp / PgDn      first / last, one page
+//     Tab                          close the list and open trayhost's list of
+//                                  tray icons in its place, when trayhost.exe is
+//                                  running (without it: select the next window,
+//                                  Shift+Tab the one before)
 //     Enter or Space               switch to the window (restores it if minimized)
 //     Delete                       close the window; the list stays open
 //     Esc, or the hotkey again     close the list, keyboard back to where it was
 //   A click on a row switches to that window. A minimized window has a grey
 //   title. A blue mark shows the window that had the keyboard.
+//   Under the list a line names these keys; [list] hints=0 in taskpop.ini
+//   hides it.
 //
 // Windows that want attention
 //   A window that flashes (what made its taskbar button blink) is remembered
@@ -102,6 +108,9 @@ static HWND g_wnd;
 static std::vector<Attention> g_attention;
 static UINT g_msgShell;  // Windows' reports about top-level windows ("SHELLHOOK")
 static UINT g_msgChosen; // notepop: the user chose one of our notices
+static UINT g_msgOpen;     // another tool asks for the list ("TaskPop.Open"; trayhost sends it on Tab)
+static UINT g_msgOpenTray; // what opens trayhost's list ("TrayHost.Open")
+static bool g_hints = true; // setting [list] hints=0: no key hints under the list
 static std::vector<Row> g_rows;
 static int g_sel;     // selected row
 static int g_top;     // first row drawn (the list scrolls when it is taller than the monitor allows)
@@ -426,6 +435,58 @@ static void MeasureColumns() {
     g_exeWidth = std::min(exe + Scale(2), Scale(200));
 }
 
+// Key hints: a line or two under the list that name the keys.
+struct Hint {
+    const wchar_t* keys; // "Del"
+    const wchar_t* what; // "close window"
+};
+struct HintPlace { // where Layout() put a hint, in client coordinates
+    const Hint* hint;
+    int x, y, keysWidth;
+};
+static const Hint kHints[] = {
+    {L"\u2191\u2193", L"select"}, {L"Enter", L"switch"}, {L"Del", L"close window"}, {L"Tab", L"tray icons"}, {L"Esc", L"close"},
+};
+static std::vector<HintPlace> g_hintPlaces;
+static int g_hintsTop; // y of the line above the hints
+
+// trayhost's window, when trayhost.exe is running: Tab goes to its list.
+static HWND TrayList() { return FindWindowW(L"TrayHostBar", nullptr); }
+
+// Puts the hints in lines, as many to a line as "width" holds, and returns the
+// height they take (0 when they are switched off). "width" grows when a single
+// hint is wider than it. The y of each place counts from the top of the hints;
+// Layout() moves them under the rows.
+static int PlaceHints(int* width) {
+    g_hintPlaces.clear();
+    if (!g_hints) return 0;
+    const bool tray = TrayList() != nullptr;
+    EnsureFont();
+    HDC dc = GetDC(g_wnd);
+    HGDIOBJ old = SelectObject(dc, g_font);
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    const int pad = Scale(8), between = Scale(14), keyGap = Scale(5), lineHeight = tm.tmHeight + Scale(3);
+    int x = pad, y = Scale(5);
+    for (const Hint& hint : kHints) {
+        if (!tray && wcscmp(hint.keys, L"Tab") == 0) continue; // nothing to switch to
+        SIZE keys = {}, what = {};
+        GetTextExtentPoint32W(dc, hint.keys, (int)wcslen(hint.keys), &keys);
+        GetTextExtentPoint32W(dc, hint.what, (int)wcslen(hint.what), &what);
+        const int w = keys.cx + keyGap + what.cx;
+        *width = std::max<int>(*width, w + 2 * pad);
+        if (x > pad && x + w > *width - pad) {
+            x = pad;
+            y += lineHeight;
+        }
+        g_hintPlaces.push_back({&hint, x, y, (int)keys.cx});
+        x += w + between;
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g_wnd, dc);
+    return y + lineHeight + Scale(3);
+}
+
 static void KeepSelectionVisible() {
     const int count = (int)g_rows.size();
     g_sel = count ? std::min(std::max(g_sel, 0), count - 1) : 0;
@@ -439,13 +500,16 @@ static void Layout() {
     MeasureColumns();
     const int rowHeight = RowHeight();
     const int areaWidth = g_area.right - g_area.left, areaHeight = g_area.bottom - g_area.top;
-    const int maxRows = std::max(1, (areaHeight * 8 / 10 - 2 * Margin()) / rowHeight);
+    int width = Margin() + IconLeft() + IconSize() + Scale(8) + g_titleWidth + (g_exeWidth ? Scale(14) + g_exeWidth : 0) +
+                Scale(8) + Margin();
+    const int hintsHeight = PlaceHints(&width);
+    const int maxRows = std::max(1, (areaHeight * 8 / 10 - 2 * Margin() - hintsHeight) / rowHeight);
     g_visible = std::min((int)g_rows.size(), maxRows);
     KeepSelectionVisible();
 
-    const int width = Margin() + IconLeft() + IconSize() + Scale(8) + g_titleWidth +
-                      (g_exeWidth ? Scale(14) + g_exeWidth : 0) + Scale(8) + Margin();
-    const int height = 2 * Margin() + std::max(1, g_visible) * rowHeight;
+    g_hintsTop = 2 * Margin() + std::max(1, g_visible) * rowHeight;
+    for (HintPlace& place : g_hintPlaces) place.y += g_hintsTop;
+    const int height = g_hintsTop + hintsHeight;
     SetWindowPos(g_wnd, HWND_TOPMOST, g_area.left + (areaWidth - width) / 2, g_area.top + (areaHeight - height) / 2, width,
                  height, SWP_NOACTIVATE | (g_shown ? SWP_SHOWWINDOW : 0));
     InvalidateRect(g_wnd, nullptr, FALSE);
@@ -525,6 +589,7 @@ static void ShowList() {
     }
     const HWND fg = GetForegroundWindow();
     g_prev = fg;
+    g_hints = GetPrivateProfileIntW(L"list", L"hints", 1, g_iniPath.c_str()) != 0;
 
     // The monitor the user is working on is the one of the active window. The
     // desktop and the taskbar are active when nothing else is; they say nothing,
@@ -623,12 +688,30 @@ static void MoveSelection(int delta, bool wrap) {
     LogSelection();
 }
 
-static void OnKeyDown(WPARAM vk) {
+// Tab: closes this list and opens trayhost's list of tray icons in its place.
+static void SwitchToTrayList() {
+    const HWND tray = TrayList();
+    if (!tray) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(tray, &pid);
+    AllowSetForegroundWindow(pid); // it has to take the keyboard, and we are the one who has it
+    Log(L"Tab: over to the tray list (%p)", tray);
+    HideList(true);
+    PostMessageW(tray, g_msgOpenTray, 0, 0);
+}
+
+static void OnKeyDown(WPARAM vk, LPARAM lp) {
     const bool shift = GetKeyState(VK_SHIFT) < 0;
+    const bool repeat = (lp & 0x40000000) != 0;
     switch (vk) {
     case VK_UP: MoveSelection(-1, true); break;
     case VK_DOWN: MoveSelection(1, true); break;
-    case VK_TAB: MoveSelection(shift ? -1 : 1, true); break;
+    case VK_TAB:
+        // With trayhost running Tab goes to its list. A Tab that is still held down
+        // from there does nothing, or the two lists would take turns.
+        if (!TrayList()) MoveSelection(shift ? -1 : 1, true);
+        else if (!repeat) SwitchToTrayList();
+        break;
     case VK_PRIOR: MoveSelection(-std::max(1, g_visible - 1), false); break;
     case VK_NEXT: MoveSelection(std::max(1, g_visible - 1), false); break;
     case VK_HOME: MoveSelection(-(int)g_rows.size(), false); break;
@@ -810,6 +893,16 @@ static void Paint(HWND hwnd) {
         SetTextColor(mem, RGB(150, 150, 150));
         DrawTextW(mem, L"No windows", -1, &text, textFlags | DT_CENTER);
     }
+    if (!g_hintPlaces.empty()) { // the key hints, under a line
+        const RECT line = {1, g_hintsTop, rc.right - 1, g_hintsTop + 1};
+        FillRect(mem, &line, border);
+        for (const HintPlace& p : g_hintPlaces) {
+            SetTextColor(mem, RGB(196, 196, 196));
+            TextOutW(mem, p.x, p.y, p.hint->keys, (int)wcslen(p.hint->keys));
+            SetTextColor(mem, RGB(134, 134, 134));
+            TextOutW(mem, p.x + p.keysWidth + Scale(5), p.y, p.hint->what, (int)wcslen(p.hint->what));
+        }
+    }
     SelectObject(mem, oldFont);
 
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
@@ -840,6 +933,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GoToWindow((HWND)wp);
         return 0;
     }
+    if (g_msgOpen && msg == g_msgOpen) { // trayhost, on Tab: open the list in its place
+        ShowList();
+        return 0;
+    }
     switch (msg) {
     case WM_HOTKEY:
         if (wp == kHotkeyId) {
@@ -862,7 +959,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kTimerAttention) CheckAttention();
         return 0;
     case WM_KEYDOWN:
-        OnKeyDown(wp);
+        OnKeyDown(wp, lp);
         return 0;
     case WM_LBUTTONDOWN: {
         const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
@@ -994,6 +1091,8 @@ static int Run(HINSTANCE inst, const Options& opt) {
     }
 
     g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
+    g_msgOpen = RegisterWindowMessageW(L"TaskPop.Open");
+    g_msgOpenTray = RegisterWindowMessageW(L"TrayHost.Open");
     g_msgShell = RegisterWindowMessageW(L"SHELLHOOK");
     const BOOL hooked = RegisterShellHookWindow(g_wnd); // to hear about flashing windows
     ApplyHotkey(ReadHotkeySetting());

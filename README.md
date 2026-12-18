@@ -277,13 +277,29 @@ a setting).
 |---|---|
 | Win+Shift+B | Open the list on the active monitor; press again to close |
 | Up / Down, Left / Right, Home / End | Select an icon |
+| Shift + the same keys | Select an icon and put the mouse pointer on it, which shows its tooltip |
 | Enter or Space | Left click |
 | Shift+Enter or the Menu key | Right click (the icon's menu) |
 | Ctrl+Enter | Double click |
-| Esc | Close the list, give the keyboard back, restore the mouse pointer |
+| Tab | Close the list and open the window list (`taskpop`) in its place; without `taskpop` running, select the next icon |
+| Esc | Close the list, give the keyboard back, put the mouse pointer back |
+
+A few lines under the list name these keys. `hints=0` under `[bar]` in the ini
+hides them.
 
 A keyboard click moves the mouse pointer onto the icon, because many programs
 open their menu at the pointer. The pointer goes back when the list closes.
+
+In the list, a row shows the first line of the icon's tooltip.
+
+Hold Shift with an arrow key (or Home / End) and the mouse pointer goes to the
+icon it selects. That icon then shows what it shows under the mouse: the
+standard tooltip, or the program's own popup for icons that have one. Both
+come up at once, without the wait that follows a real mouse move.
+
+The pointer goes back when the list closes, but only when the keyboard alone
+has moved it. Once you have moved the mouse while the list was open, the
+pointer stays where it is.
 
 The mouse works too. Right-click the grip (the dotted strip above the list)
 for the list's own menu: keyboard mode, the view, "Show only on the hotkey",
@@ -363,6 +379,7 @@ still=600
 
 `right` / `bottom` are the position used when the list is always visible,
 `view` is `list` or `bar`, and `popup=1` means "show only on the hotkey".
+`hints=0` under `[bar]` hides the key hints under the list.
 `[marks]` is optional: `changed=0` turns off the marks for changed icons;
 `quiet`, `live` and `normal` list programs for the
 [three modes](#three-modes-for-an-icon), and `often` and `still` say when an
@@ -564,7 +581,8 @@ cmd /c ".\taskpop\build.bat"
 
 This makes `taskpop.exe` in the `taskpop` folder. It can be run from there, or
 copied to the folder with the other programs (see [Install](#install)). It is
-one file; its only setting (the hotkey) is kept in `taskpop.ini` next to it.
+one file; its settings (the hotkey, and `hints=0` under `[list]` to hide the
+key hints) are kept in `taskpop.ini` next to it.
 
 ```powershell
 .\taskpop\taskpop.exe
@@ -582,11 +600,15 @@ by hand, or add your own shortcut. To end it:
 | Key | Action |
 |---|---|
 | Win+Shift+Q | Open the list on the active monitor; press again to close |
-| Up / Down, Tab / Shift+Tab | Select a window (wraps around) |
+| Up / Down | Select a window (wraps around) |
 | Home / End, PgUp / PgDn | First / last, one page |
 | Enter or Space | Switch to the window (restores it if it is minimized) |
 | Delete | Close the window; the list stays open |
+| Tab | Close the list and open the tray list (`trayhost`) in its place; without `trayhost` running, select the next window (Shift+Tab the one before) |
 | Esc | Close the list, give the keyboard back |
+
+A line under the list names these keys; `hints=0` under `[list]` in
+`taskpop.ini` hides it.
 
 A click on a row switches to that window. A minimized window has a grey title.
 A blue mark shows the window that had the keyboard when the list opened.
