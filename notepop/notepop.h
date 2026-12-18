@@ -1,6 +1,6 @@
 // notepop.h - how a program shows a notice through notepop.exe.
 //
-// notepop.exe shows small notices in a corner of the screen: "something wants
+// notepop.exe shows small notices at the left end of the taskbar: "something wants
 // your attention". It only displays. It does not know what a notice is about;
 // the program that sends a notice decides when to show it, when to take it
 // away, and what happens when the user chooses it.
@@ -38,7 +38,7 @@
 //
 //   A live item is not a notice. It is an icon the sender wants on screen all
 //   the time, such as a tray icon that changes often. It is never a card, has
-//   no orange line, sits at the corner end of the strip, and the hotkey passes
+//   no orange line, sits at the outer end of the strip, and the hotkey passes
 //   it by. Showing the same key again replaces the picture. Both mouse buttons
 //   are passed to the sender: "chosen" arrives with wParam = key and
 //   lParam = NOTEPOP_BUTTON_LEFT or NOTEPOP_BUTTON_RIGHT. Only the sender takes
@@ -65,7 +65,7 @@ struct NotePopNotice {
     UINT32 flags;     // NOTEPOP_QUIET, NOTEPOP_LIVE
     UINT64 key;       // the sender's own number for this notice
     UINT32 sender;    // window told when the notice is chosen (handles fit in 32 bits), 0 = none
-    UINT32 icon;      // icon handle to show, copied on receipt, 0 = notepop's default
+    UINT32 icon;      // icon handle to show, copied on receipt, 0 = a bell
     WCHAR title[64];  // first line of the card
     WCHAR text[128];  // second line of the card
 };

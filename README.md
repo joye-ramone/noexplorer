@@ -16,6 +16,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 | Tray | The notification area ("system tray") | `traycore.exe`, `traypop.exe` | [traypop](traypop) | Works, see [Tray](#tray-traypop) |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
 | Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
+| Volume | The volume and microphone icons, the window Windows shows on the volume keys | `volpop.exe` | [volpop](volpop) | First version, see [Volume](#volume-volpop) |
 | File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works, in daily use through Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
 
 Each part has its own folder with its own sources and `build.bat`. Commands in
@@ -28,16 +29,18 @@ The hotkeys, as they come:
 | Win+Shift+B | `traypop.exe` | Opens the list of tray icons |
 | Win+Shift+Q | `taskpop.exe` | Opens the list of open windows |
 | Win+Shift+G | `notepop.exe` | Chooses the newest notice |
+| Win+F10 | `volpop.exe` | Opens the sound devices and microphones |
+| Win+F9, Win+F11, Win+F12 | `volpop.exe` | Sound: mute, down, up; with Shift the microphone |
 
 Each can be changed with the program's `--hotkey` option. Tab in either list
-switches to the other one. All four programs go into one folder; only
+switches to the other one. All five programs go into one folder; only
 `traycore.exe` starts at logon, the others are started by hand (see
 [Install](#install)).
 
 ## Download
 
 Each release on the [Releases](https://github.com/joye-ramone/noexplorer/releases)
-page has `noexplorer-windows-x64.zip`: the four programs, the two headers for
+page has `noexplorer-windows-x64.zip`: the five programs, the two headers for
 other tools (`traycore.h`, `notepop.h`), the Windhawk mod's source, this file
 and the license. Unpack it into a folder of your choice and follow
 [Install](#install) from step 2. The programs are 64-bit and need Windows 10
@@ -94,7 +97,8 @@ get that back without showing the taskbar:
   and the list goes away again.
 
 Not goals: the clock, network, volume and battery icons (those are part of
-Explorer, not tray icons of a program), balloon notifications, and replacing
+Explorer, not tray icons of a program; for the volume there is
+[volpop](#volume-volpop)), balloon notifications, and replacing
 the taskbar itself.
 
 ## How it works
@@ -173,7 +177,8 @@ program](#using-traycore-from-another-program).
 **Icons that cannot be clicked are left out.** An icon without a callback
 message (Explorer's own volume icon, or an icon that was only seen through a
 later update) can be drawn but does nothing. Those are kept out of the list and
-named in the "Not usable" entry of the list's menu, for diagnosis.
+named in the "Not listed" entry of the list's menu, for diagnosis. So are the
+icons kept out with the `hide` setting.
 
 **The list opens in the middle and closes by itself.** The workflow is: hotkey,
 arrows, Enter, done. So the list appears centred on the monitor of the active
@@ -259,8 +264,8 @@ After a rebuild, repeat step 1 and start both programs again (steps 3 and 4).
 
 ### The other programs
 
-`taskpop.exe` and `notepop.exe` go into the same folder, with `notepop.h` for
-other tools that want to send notices. Neither is started at logon. Close
+`taskpop.exe`, `notepop.exe` and `volpop.exe` go into the same folder, with
+`notepop.h` for other tools that want to send notices. None is started at logon. Close
 running copies first, then copy and start them; notepop first, so that it is
 there when the others have something to say:
 
@@ -268,19 +273,22 @@ there when the others have something to say:
 $dir = 'C:\Tools\noexplorer'
 if (Test-Path "$dir\taskpop.exe") { & "$dir\taskpop.exe" --exit }
 if (Test-Path "$dir\notepop.exe") { & "$dir\notepop.exe" --exit }
+if (Test-Path "$dir\volpop.exe") { & "$dir\volpop.exe" --exit }
 Start-Sleep -Seconds 1
-Copy-Item .\taskpop\taskpop.exe, .\notepop\notepop.exe, .\notepop\notepop.h $dir
+Copy-Item .\taskpop\taskpop.exe, .\notepop\notepop.exe, .\notepop\notepop.h, .\volpop\volpop.exe $dir
 & "$dir\notepop.exe"
 & "$dir\taskpop.exe"
+& "$dir\volpop.exe"
 ```
 
-Nothing appears: the window list waits for its hotkey (Win+Shift+Q), and
-notepop is hidden while there are no notices.
+Nothing appears except volpop's microphone icon in the tray: the window list
+waits for its hotkey (Win+Shift+Q), and notepop is hidden while there are no
+notices.
 
 ### Check
 
 ```powershell
-Get-Process traycore, traypop, taskpop, notepop | Select-Object Name, Id, Path
+Get-Process traycore, traypop, taskpop, notepop, volpop | Select-Object Name, Id, Path
 ```
 
 ```powershell
@@ -302,6 +310,10 @@ C:\Tools\noexplorer\notepop.exe --exit
 ```
 
 ```powershell
+C:\Tools\noexplorer\volpop.exe --exit
+```
+
+```powershell
 C:\Tools\noexplorer\traycore.exe --exit
 ```
 
@@ -310,9 +322,9 @@ Unregister-ScheduledTask -TaskName 'TrayCore' -Confirm:$false
 ```
 
 Then delete the folder. Nothing else is written anywhere: no registry
-entries, and the only settings files are `traypop.ini`, `taskpop.ini` and
-`notepop.ini` next to the programs (each appears when its program first saves
-a setting).
+entries, and the only settings files are `traypop.ini`, `taskpop.ini`,
+`notepop.ini` and `volpop.ini` next to the programs (each appears when its
+program first saves a setting).
 
 ## Use
 
@@ -432,7 +444,7 @@ Esc and the hotkey do not move the pointer.
 
 The mouse works too. Right-click the grip (the dotted strip above the list)
 for the list's own menu: keyboard mode, the view, "Show only on the hotkey",
-"Reload icons", "Not usable", Exit.
+"Reload icons", "Not listed", Exit.
 
 ### Icons that changed
 
@@ -441,7 +453,7 @@ colour). With the list closed nobody sees that, so `traypop` marks an icon
 whose picture changed while the list was closed: an orange dot and an orange
 title in the list, and the list opens with that icon selected. If
 [notepop](#notices-notepop) is running, the icon also appears as a small
-notice in the corner of the screen; choosing the notice opens the list.
+notice at the left end of the taskbar; choosing the notice opens the list.
 Opening the list and closing it again clears all marks.
 
 Programs send the same picture again and again, so the pixels are compared,
@@ -502,6 +514,7 @@ changed=1
 quiet=meter.exe,other.exe
 live=vpn.exe
 normal=chat.exe
+hide=explorer.exe#100,other.exe
 often=5
 still=600
 ```
@@ -512,7 +525,11 @@ still=600
 `[marks]` is optional: `changed=0` turns off the marks for changed icons;
 `quiet`, `live` and `normal` list programs for the
 [three modes](#three-modes-for-an-icon), and `often` and `still` say when an
-icon becomes live by itself and when it stops. `[marks]` is read at start and
+icon becomes live by itself and when it stops. `hide` keeps icons out of the
+list, and they are never marked or live: `other.exe` means all icons of a
+program, `other.exe#7` the one it numbered 7 (the log names each icon with its
+number). `explorer.exe#100` is Windows' own volume icon, which
+[volpop](#volume-volpop) makes unnecessary. `[marks]` is read at start and
 each time the list opens, so a changed list needs no restart. Do not put
 comments after a value: they would be read as part of it.
 
@@ -628,7 +645,7 @@ Not checked yet:
 
 - **A real logon.** Whether the task starts the recorder early enough to hear
   every program register its icon. Programs that register earlier and do not
-  answer `TaskbarCreated` end up under "Not usable" (on this machine: Windows
+  answer `TaskbarCreated` end up under "Not listed" (on this machine: Windows
   Security) or are missing (NVIDIA). Restarting `traycore` by hand has the
   same effect until the next logon.
 - **Programs running as administrator.** Windows restricts messages from a
@@ -639,7 +656,8 @@ Not checked yet:
 - Depends on an undocumented mechanism: the `Shell_TrayWnd` class name and the
   layout of the `WM_COPYDATA` message. Both have been stable for many Windows
   versions, but nothing guarantees it.
-- The clock, network, volume and battery icons are not covered.
+- The clock, network, volume and battery icons are not covered. Volume has its
+  own program, [volpop](#volume-volpop).
 - Progress bars and overlay icons are recorded and passed on to Explorer; the
   taskbar's other button features (thumbnail buttons, thumbnail clipping) are
   passed on unread and are not checked. See
@@ -761,7 +779,7 @@ re-reads the records while it is open.
 button blink) is remembered from its first flash until it is activated or
 closed. Its row has an orange mark and an orange title, and the list opens
 with that row selected. If [notepop](#notices-notepop) is running, the window
-also appears as a notice in the corner of the screen; choosing the notice
+also appears as a notice at the left end of the taskbar; choosing the notice
 switches to the window. A program that stops its own flashing without being
 activated stays marked: Windows gives no reliable sign of that.
 
@@ -826,8 +844,8 @@ Not checked, or missing:
 
 # Notices: notepop
 
-`notepop.exe` shows small notices in a corner of the screen: "something wants
-you". It replaces what the taskbar did with a blinking button, for the time the
+`notepop.exe` shows small notices at the left end of the taskbar: "something
+wants you". It replaces what the taskbar did with a blinking button, for the time the
 lists are closed. It only displays. The program that sends a notice decides
 when to show it, when to take it away, and what happens when it is chosen.
 
@@ -840,9 +858,15 @@ when to show it, when to take it away, and what happens when it is chosen.
   the sender, which then does what the notice is about.
 - notepop never takes the keyboard, and is hidden while there is nothing to
   show.
+- The strip lies on the taskbar, and goes to the monitor the mouse is on. With
+  a hidden taskbar it sits in the same place, at the bottom edge of the screen.
+  The strip's window is *owned* by that taskbar, so Windows keeps it in front,
+  also when the Start menu lifts the taskbar above all ordinary windows. Being
+  always-on-top alone is not enough: the taskbar covers such a window each time
+  it is used. A full screen window covers the strip, as it covers the taskbar.
 - A program can also keep **live items** in the strip: icons that are not
   notices and stay until the program takes them away. They have no orange
-  line and sit at the corner end of the strip, so they do not move when
+  line and sit at the outer end of the strip, so they do not move when
   notices come and go. The hotkey passes them by, and both mouse buttons are
   passed to the sender.
 
@@ -862,17 +886,19 @@ notepop.exe --show TITLE [TEXT]   show a notice from the command line
 notepop.exe --exit                close the running instance
 ```
 
-`notepop.ini` next to the program keeps the hotkey and the corner:
+`notepop.ini` next to the program keeps the hotkey and the place:
 
 ```ini
 [keys]
 hotkey=Win+Shift+G
 [place]
-corner=bottom-right
+corner=taskbar-left
+monitor=mouse
 ```
 
-`corner` is `bottom-right`, `bottom-left`, `top-right` or `top-left`, on the
-primary monitor.
+`corner` is `taskbar-left`, or `bottom-left`, `bottom-right`, `top-left` or
+`top-right` for a corner of the screen next to the taskbar. `monitor` is
+`mouse` or `primary`. The place is read again whenever the strip changes.
 
 ## Sending a notice from another program
 
@@ -898,8 +924,107 @@ queued.
 
 Checked with a script: a notice from the command line, the corner, the card
 shrinking to an icon, right-click, and the notices of `taskpop` and `traypop`.
-Live items were checked through `traypop`. Not checked: several notices at
-once, live items next to notices, the hotkey, other corners, mixed DPI.
+Live items were checked through `traypop`. Also checked, on both monitors'
+taskbars: following the mouse (about 0.15 s), and staying visible at a click on
+the taskbar, with the Start menu open, and when the mouse changes monitors while
+it is open (screen pictures every 13 ms, the strip was in all of them). A strip
+that was destroyed, as happens when Explorer restarts, came back after 0.25 s.
+Not checked: a real restart of Explorer, the hotkey, the corners next to the
+taskbar, a hidden taskbar, mixed DPI.
+
+# Volume: volpop
+
+`volpop.exe` sets the volume of the sound and the microphone with hotkeys. It
+replaces three things: the volume icon, the window Windows shows on the volume
+keys, and a separate microphone icon.
+
+- A small **bar** shows each change for about a second, on the monitor of the
+  active window: green, or red while muted. It never takes the keyboard, and
+  clicks go through it.
+- The **panel** lists every output device and microphone, for use from the
+  keyboard. The ones in use have a blue mark.
+- A **tray icon** shows the microphone, with a red line while it is muted.
+  Click mutes it, right-click opens the panel, the wheel changes its level.
+- The **wheel over the taskbar** changes the volume, for the times the taskbar
+  is shown. Over the tray icons it is left to them.
+
+| Hotkey | What it does |
+|---|---|
+| Win+F9 | Mute the sound, or switch it on again |
+| Win+F11, Win+F12 | Sound down, up |
+| Win+Shift+F9 | Mute the microphone, or switch it on again |
+| Win+Shift+F11, Win+Shift+F12 | Microphone down, up |
+| The keyboard's volume keys | Sound, with volpop's bar in place of Windows' own |
+| Win+F10 | Open the panel, press again to close |
+
+| In the panel | What it does |
+|---|---|
+| Up, Down, Home, End | Choose a device |
+| Left, Right | Volume down, up |
+| PgDn, PgUp | Volume down, up by 10 |
+| M or Space | Mute, or switch on again |
+| Enter | Make it the default device, for everything including calls |
+| Esc | Close |
+
+The mouse works too: click the picture to mute, drag the level, or use the
+wheel. The panel closes when another window gets the keyboard.
+
+Changing the sound's volume switches it on again when it was muted. The
+microphone is only switched on by making it louder, never by making it quieter.
+
+```powershell
+cmd /c ".\volpop\build.bat"
+```
+
+```
+volpop.exe [--log FILE] [--hotkey NAME COMBO]
+volpop.exe --do NAME     do it in the running instance, for scripts
+volpop.exe --exit        close the running instance
+```
+
+`NAME` is `mute`, `down`, `up`, `mic_mute`, `mic_down`, `mic_up` or `panel`,
+for example `volpop.exe --hotkey panel Ctrl+Alt+V`. The combination can also
+be `none`.
+
+`volpop.ini` next to the program, with the defaults. Apart from a change made
+with `--hotkey`, it is read when the program starts:
+
+```ini
+[keys]
+mute=Win+F9
+media=1          ; 0: leave the keyboard's volume keys to Windows
+[volume]
+step=2           ; percent per key press or wheel notch
+wheel=1          ; 0: no wheel over the taskbar
+[bar]
+ms=1200          ; how long the bar stays; 0: no bar
+[icon]
+microphone=1     ; 0: no tray icon
+[panel]
+hints=1          ; 0: no key hints under the panel
+```
+
+## How volpop works
+
+- **Volumes** are read and set with Windows' documented audio interfaces, and
+  Windows reports every change made elsewhere, so the icon and the panel are
+  always current. "The sound" is the default multimedia output, "the
+  microphone" is the default for calls.
+- **The default device** has no documented call. volpop uses the interface of
+  Windows' own Sound window (`IPolicyConfig`), as other switchers do.
+- **A hotkey somebody else has** is caught with a keyboard hook. Windows 11
+  needs this for Win+F11, which turns on the Xbox full screen mode. Such a
+  key is left alone while a program running as administrator has the keyboard,
+  because Windows does not show volpop the keys then; Win+F11 then does what
+  Windows does with it. Hotkeys that are free work everywhere.
+- **The wheel** needs a mouse hook, with the same limit. Both hooks have a
+  thread of their own that does nothing else.
+
+Checked with a script that reads the levels back from Windows: every hotkey,
+the volume keys, the wheel over the taskbar and over the microphone icon, and
+in the panel the keys, the mute and switching the default output. Not checked:
+the mouse in the panel, clicks on the microphone icon, plugging a device in or
+out, mixed DPI, a light taskbar.
 
 # Taskbar button extras: what was found
 

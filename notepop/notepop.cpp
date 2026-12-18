@@ -1,6 +1,7 @@
-// notepop.cpp - shows small notices in a corner of the screen, for Windows 10/11
-// with the taskbar hidden. It stands in for what a flashing taskbar button did:
-// telling the user that something wants attention while nothing else shows it.
+// notepop.cpp - shows small notices at the left end of the taskbar, or where it
+// would be when it is hidden, for Windows 10/11. It stands in for what a
+// flashing taskbar button did: telling the user that something wants attention
+// while nothing else shows it.
 // notepop.h says how other programs use it.
 //
 // How it works
@@ -8,9 +9,17 @@
 //   title, text) on an orange-brown background for a few seconds and then
 //   shrinks to its icon. Nothing blinks: a new notice shows by its colour. The icon stays
 //   until the program that sent the notice takes it away. All notices sit in
-//   one strip in a corner of the primary monitor; the strip is hidden while
-//   there are none. It is an ordinary always-on-top window: it does not need
-//   Explorer, and it never takes the keyboard.
+//   one strip at the left end of the taskbar, on the monitor the mouse is on;
+//   the strip is hidden while there are none. It never takes the keyboard.
+//
+//   The strip's window is owned by that monitor's taskbar. Windows then keeps it
+//   in front of the taskbar, also when the Start menu lifts the taskbar above
+//   all ordinary windows. Being always-on-top alone is not enough: the taskbar
+//   is that too, and covers the strip each time it is used. Windows destroys an
+//   owned window together with its owner, so the strips (one for each taskbar)
+//   are windows of their own that are made again when Explorer restarts; the
+//   notices stay with the hidden main window. Without a taskbar the strip is an
+//   ordinary always-on-top window.
 //
 //   notepop does not know what a notice is about. Choosing a notice tells its
 //   sender, which then does the right thing (switches to the window, opens its
@@ -40,7 +49,9 @@
 //
 //   notepop.ini, next to the program:
 //     [place]
-//     corner=bottom-right       or bottom-left, top-right, top-left
+//     corner=taskbar-left       on the taskbar; or a corner of the free area:
+//                               bottom-left, bottom-right, top-left, top-right
+//     monitor=mouse             the one the mouse is on, or primary
 //     [keys]
 //     hotkey=Win+Shift+G
 
@@ -61,9 +72,13 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shcore.lib")
+// Message boxes and other Windows controls with the current look (Common Controls version 6).
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
+                        "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+G";
 static const ULONGLONG kCardMs = 6000; // how long a new notice stays a card
+static const UINT kTickMs = 250;
 static const size_t kMaxItems = 12;    // older notices make room for new ones
 enum { kHotkeyId = 1 };
 enum { kTimerTick = 1 };
@@ -81,11 +96,25 @@ struct Item { // one notice
     RECT rc = {};            // its place in the strip
 };
 
-static HWND g_wnd;
+static const wchar_t kStripClass[] = L"NotePopStrip";
+
+static HWND g_wnd;   // the main window, never shown: gets the messages of other programs
+struct Strip { // a window that can show the notices
+    HWND wnd;
+    HWND owner; // the taskbar it was made for, or null
+};
+static std::vector<Strip> g_strips; // one for each taskbar, so that none has to be made while the Start menu is open
+static HWND g_strip;                // the one in use, null when there is none
+static std::vector<HWND> g_taskbars; // the ones found so far
+static HINSTANCE g_inst;
 static std::vector<Item> g_items; // oldest first
 static UINT g_dpi = 96;
-static HFONT g_font; // made for g_dpi
-static UINT g_msgChosen;
+static HFONT g_font;  // made for g_dpi
+static HFONT g_glyph; // the same, for the default icon; null when Windows' icon font is missing
+static HMONITOR g_monitor;  // the one the strip was placed on
+static bool g_followMouse;  // setting: the strip goes to the monitor the mouse is on
+static bool g_onTaskbar;    // setting: the strip lies on the taskbar
+static UINT g_msgChosen, g_msgTaskbarCreated;
 static UINT g_hotMods, g_hotVk;
 static bool g_hotRegistered;
 static std::wstring g_hotText;
@@ -122,35 +151,142 @@ static bool IsCard(const Item& item) { return !item.quiet && !item.live && GetTi
 // Layout
 // ---------------------------------------------------------------------------
 
+// Windows 11's icon font, or Windows 10's; both have the same characters.
+static HFONT GlyphFont(int height) {
+    HDC dc = GetDC(nullptr);
+    HFONT font = nullptr;
+    for (const wchar_t* face : {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"}) {
+        font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
+        if (!font) continue;
+        HGDIOBJ old = SelectObject(dc, font);
+        wchar_t got[LF_FACESIZE] = L"";
+        GetTextFaceW(dc, ARRAYSIZE(got), got);
+        SelectObject(dc, old);
+        if (_wcsicmp(got, face) == 0) break;
+        DeleteObject(font); // Windows put another font in its place
+        font = nullptr;
+    }
+    ReleaseDC(nullptr, dc);
+    return font;
+}
+
+static void FreeFonts() {
+    if (g_font) DeleteObject(g_font);
+    if (g_glyph) DeleteObject(g_glyph);
+    g_font = g_glyph = nullptr;
+}
+
 static void EnsureFont() {
     static UINT fontDpi = 0;
     if (g_font && fontDpi == g_dpi) return;
-    if (g_font) DeleteObject(g_font);
+    FreeFonts();
+    g_glyph = GlyphFont(IconSize());
     NONCLIENTMETRICSW ncm = {sizeof(ncm)};
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, g_dpi);
     g_font = CreateFontIndirectW(&ncm.lfMessageFont);
     fontDpi = g_dpi;
 }
 
-// Places every notice in the strip and the strip in its corner of the primary
-// monitor. Hides the strip when there is nothing to show.
+static HMONITOR PrimaryMonitor() {
+    const POINT origin = {0, 0};
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
+
+// The monitor the strip belongs on now. The pointer cannot be read while the
+// computer is locked: the strip then stays where it is.
+static HMONITOR WantedMonitor() {
+    POINT pt;
+    if (!g_followMouse) return PrimaryMonitor();
+    if (GetCursorPos(&pt)) return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    return g_monitor ? g_monitor : PrimaryMonitor();
+}
+
+// The taskbar on a monitor, or null. Explorer's only: traycore has a window of
+// the same class, and Windows finds that one first. While the Start menu is open
+// the taskbar is on a layer above the ordinary windows, where a search does not
+// find it: the ones found before are remembered.
+static HWND TaskbarOn(HMONITOR mon) {
+    std::vector<HWND>& bars = g_taskbars;
+    bars.erase(std::remove_if(bars.begin(), bars.end(), [](HWND h) { return !IsWindow(h); }), bars.end());
+    auto onMonitor = [&]() -> HWND {
+        for (HWND h : bars)
+            if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon) return h;
+        return nullptr;
+    };
+    if (const HWND h = onMonitor()) return h;
+    DWORD explorer = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &explorer);
+    if (!explorer) return nullptr;
+    for (const wchar_t* cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
+        for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, cls, nullptr)) != nullptr;) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (pid == explorer && std::find(bars.begin(), bars.end(), h) == bars.end()) bars.push_back(h);
+        }
+    }
+    return onMonitor();
+}
+
+// The strip for a taskbar (null: for none), made when there is none yet. What
+// Windows says about a window's owner is not asked: it is "none" while the Start
+// menu is open.
+static HWND StripFor(HWND owner) {
+    for (size_t i = g_strips.size(); i-- > 0;) // strips whose taskbar, or who themselves, are gone
+        if (!IsWindow(g_strips[i].wnd)) g_strips.erase(g_strips.begin() + i);
+        else if (g_strips[i].owner && !IsWindow(g_strips[i].owner)) DestroyWindow(g_strips[i].wnd); // WM_DESTROY drops it
+    for (const Strip& strip : g_strips)
+        if (strip.owner == owner) return strip.wnd;
+    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    HWND wnd = CreateWindowExW(exStyle, kStripClass, L"Note pop", WS_POPUP, 0, 0, 0, 0, owner, nullptr, g_inst, nullptr);
+    const DWORD error = wnd ? 0 : GetLastError();
+    if (!wnd && owner) // better one that the taskbar can cover than none
+        wnd = CreateWindowExW(exStyle, kStripClass, L"Note pop", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
+    Log(L"strip %p for taskbar %p, error %lu", wnd, owner, error);
+    if (wnd) g_strips.push_back({wnd, owner});
+    return wnd;
+}
+
+// Chooses the strip that belongs on a monitor. Returns false when there is none.
+static bool ChooseStrip(HMONITOR mon) {
+    const HWND wnd = StripFor(g_onTaskbar ? TaskbarOn(mon) : nullptr);
+    if (g_onTaskbar) {
+        const std::vector<HWND> bars = g_taskbars;
+        for (HWND bar : bars) StripFor(bar); // the other taskbars get theirs now too
+    }
+    if (g_strip && g_strip != wnd) ShowWindow(g_strip, SW_HIDE);
+    g_strip = wnd;
+    return wnd != nullptr;
+}
+
+// Places every notice in the strip and the strip in its place on the monitor.
+// Hides the strip when there is nothing to show.
 static void Layout() {
     if (g_items.empty()) {
         KillTimer(g_wnd, kTimerTick);
-        ShowWindow(g_wnd, SW_HIDE);
+        if (g_strip) ShowWindow(g_strip, SW_HIDE);
         return;
     }
-    const POINT origin = {0, 0};
-    const HMONITOR mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    wchar_t corner[32], monitor[32];
+    GetPrivateProfileStringW(L"place", L"corner", L"taskbar-left", corner, ARRAYSIZE(corner), g_iniPath.c_str());
+    GetPrivateProfileStringW(L"place", L"monitor", L"mouse", monitor, ARRAYSIZE(monitor), g_iniPath.c_str());
+    g_onTaskbar = _wcsicmp(corner, L"taskbar-left") == 0;
+    g_followMouse = _wcsicmp(monitor, L"primary") != 0;
+    const bool top = _wcsnicmp(corner, L"top", 3) == 0;
+    const bool left = g_onTaskbar || wcsstr(corner, L"left") != nullptr;
+
+    HMONITOR mon = WantedMonitor();
     MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
+    if (!GetMonitorInfoW(mon, &mi)) { // the monitor was just unplugged
+        mon = PrimaryMonitor();
+        GetMonitorInfoW(mon, &mi);
+    }
+    if (mon != g_monitor) Log(L"strip on monitor %ld,%ld-%ld,%ld", mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom);
+    g_monitor = mon;
+    SetTimer(g_wnd, kTimerTick, kTickMs, nullptr); // also tries again when the strip could not be made
+    if (!ChooseStrip(mon)) return;
     UINT dpiX = 96, dpiY = 96;
     if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) g_dpi = dpiX;
-
-    wchar_t corner[32];
-    GetPrivateProfileStringW(L"place", L"corner", L"bottom-right", corner, ARRAYSIZE(corner), g_iniPath.c_str());
-    const bool top = _wcsnicmp(corner, L"top", 3) == 0;
-    const bool left = wcsstr(corner, L"left") != nullptr;
 
     // Live items take the end of the strip that is in the corner, notices the
     // other end: the live ones then stay where they are when notices come and go.
@@ -160,7 +296,7 @@ static void Layout() {
             if (g_items[i].live == (left ? pass == 0 : pass == 1)) order.push_back(i);
 
     EnsureFont();
-    HDC dc = GetDC(g_wnd);
+    HDC dc = GetDC(g_strip);
     HGDIOBJ oldFont = SelectObject(dc, g_font);
     const int height = StripHeight();
     int x = 0;
@@ -178,14 +314,17 @@ static void Layout() {
         x += width;
     }
     SelectObject(dc, oldFont);
-    ReleaseDC(g_wnd, dc);
+    ReleaseDC(g_strip, dc);
 
     const int gap = Scale(12);
     const int px = left ? mi.rcWork.left + gap : mi.rcWork.right - gap - x;
-    const int py = top ? mi.rcWork.top + gap : mi.rcWork.bottom - gap - height;
-    SetWindowPos(g_wnd, HWND_TOPMOST, px, py, x, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(g_wnd, nullptr, FALSE);
-    SetTimer(g_wnd, kTimerTick, 500, nullptr);
+    int py = top ? mi.rcWork.top + gap : mi.rcWork.bottom - gap - height;
+    if (g_onTaskbar) { // in the middle of the taskbar's height; a hidden taskbar takes no space
+        const int bar = mi.rcMonitor.bottom - mi.rcWork.bottom;
+        py = mi.rcMonitor.bottom - height - (bar > 0 ? std::max((bar - height) / 2, 0) : Scale(3));
+    }
+    SetWindowPos(g_strip, HWND_TOPMOST, px, py, x, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_strip, nullptr, FALSE);
 }
 
 static int HitTest(POINT pt) {
@@ -267,10 +406,13 @@ static void Choose(int index, int button) {
     }
 }
 
-// Twice a second while there are notices: cards that have had their time shrink
-// to icons, and notices of programs that are gone are dropped.
+// A few times a second while there are notices: cards that have had their time
+// shrink to icons, notices of programs that are gone are dropped, and the strip
+// follows the mouse to another monitor and stays with its taskbar.
 static void Tick() {
-    bool changed = false;
+    // Explorer may have ended or started: no strip, or one for another taskbar.
+    bool changed = !IsWindow(g_strip) || WantedMonitor() != g_monitor ||
+                   (g_onTaskbar && StripFor(TaskbarOn(g_monitor)) != g_strip);
     for (int i = (int)g_items.size() - 1; i >= 0; --i) {
         if (g_items[i].sender && !IsWindow(g_items[i].sender)) {
             RemoveAt(i, L"sender gone");
@@ -366,6 +508,20 @@ static void ApplyHotkey(std::wstring text) {
 // Window
 // ---------------------------------------------------------------------------
 
+// Draws an item's icon with its top left corner at x, y. An item without one gets a bell.
+static void DrawItemIcon(HDC dc, const Item& item, int x, int y, int size) {
+    if (item.icon || !g_glyph) {
+        DrawIconEx(dc, x, y, item.icon ? item.icon : LoadIconW(nullptr, IDI_INFORMATION), size, size, 0, nullptr, DI_NORMAL);
+        return;
+    }
+    HGDIOBJ old = SelectObject(dc, g_glyph);
+    const COLORREF oldColor = SetTextColor(dc, RGB(255, 190, 90));
+    RECT rc = {x, y, x + size, y + size};
+    DrawTextW(dc, L"\xEA8F", 1, &rc, DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP | DT_CENTER | DT_VCENTER);
+    SetTextColor(dc, oldColor);
+    SelectObject(dc, old);
+}
+
 static void Paint(HWND hwnd) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -396,15 +552,13 @@ static void Paint(HWND hwnd) {
             FillRect(mem, &line, border);
         }
         if (item.live) { // not a notice: the icon alone, in the middle
-            DrawIconEx(mem, item.rc.left + (height - size) / 2, item.rc.top + (height - size) / 2,
-                       item.icon ? item.icon : LoadIconW(nullptr, IDI_INFORMATION), size, size, 0, nullptr, DI_NORMAL);
+            DrawItemIcon(mem, item, item.rc.left + (height - size) / 2, item.rc.top + (height - size) / 2, size);
             continue;
         }
         const int lineTop = item.rc.bottom - 1 - Scale(2); // the orange line sits on the bottom edge
         const RECT mark = {item.rc.left + 1, lineTop, item.rc.right - 1, item.rc.bottom - 1};
         FillRect(mem, &mark, attention);
-        DrawIconEx(mem, item.rc.left + (height - size) / 2, item.rc.top + (lineTop - size) / 2,
-                   item.icon ? item.icon : LoadIconW(nullptr, IDI_INFORMATION), size, size, 0, nullptr, DI_NORMAL);
+        DrawItemIcon(mem, item, item.rc.left + (height - size) / 2, item.rc.top + (lineTop - size) / 2, size);
         if (!item.card) continue;
 
         const int middle = item.rc.top + (lineTop - Scale(1)) / 2;
@@ -430,7 +584,44 @@ static void Paint(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
+static LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE; // a click never takes the keyboard away from the user's window
+    case WM_LBUTTONUP: {
+        const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        Choose(HitTest(pt), NOTEPOP_BUTTON_LEFT);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        const int index = HitTest(pt);
+        if (index >= 0 && g_items[index].live) {
+            Choose(index, NOTEPOP_BUTTON_RIGHT); // the sender's icon, not ours to remove
+        } else if (index >= 0) {
+            RemoveAt(index, L"dismissed");
+            Layout();
+        }
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        Paint(hwnd);
+        return 0;
+    case WM_DESTROY: // by us at the end, or by Windows together with the taskbar: Tick() makes a new one
+        if (hwnd == g_strip) g_strip = nullptr;
+        g_strips.erase(std::remove_if(g_strips.begin(), g_strips.end(), [&](const Strip& s) { return s.wnd == hwnd; }), g_strips.end());
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+        Layout(); // Explorer has started: the strip gets the new taskbar as its owner
+        return 0;
+    }
     switch (msg) {
     case WM_COPYDATA: {
         const COPYDATASTRUCT* data = (const COPYDATASTRUCT*)lp;
@@ -468,32 +659,9 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerTick) Tick();
         return 0;
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE; // a click never takes the keyboard away from the user's window
-    case WM_LBUTTONUP: {
-        const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
-        Choose(HitTest(pt), NOTEPOP_BUTTON_LEFT);
-        return 0;
-    }
-    case WM_RBUTTONUP: {
-        const POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
-        const int index = HitTest(pt);
-        if (index >= 0 && g_items[index].live) {
-            Choose(index, NOTEPOP_BUTTON_RIGHT); // the sender's icon, not ours to remove
-        } else if (index >= 0) {
-            RemoveAt(index, L"dismissed");
-            Layout();
-        }
-        return 0;
-    }
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
         Layout(); // the monitor or its work area may have changed
-        return 0;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT:
-        Paint(hwnd);
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
@@ -546,12 +714,16 @@ static Options ParseCommandLine() {
 // released again on every way out.
 static int Run(HINSTANCE inst, const Options& opt) {
     auto cleanup = [&] {
+        while (!g_strips.empty()) {
+            const HWND wnd = g_strips.back().wnd;
+            g_strips.pop_back();
+            DestroyWindow(wnd);
+        }
         if (g_wnd && IsWindow(g_wnd)) DestroyWindow(g_wnd);
         g_wnd = nullptr;
         for (Item& item : g_items) FreeItem(&item);
         g_items.clear();
-        if (g_font) DeleteObject(g_font);
-        g_font = nullptr;
+        FreeFonts();
         Log(L"exit");
         if (g_log) fclose(g_log);
         g_log = nullptr;
@@ -559,6 +731,8 @@ static int Run(HINSTANCE inst, const Options& opt) {
 
     if (!opt.logPath.empty()) g_log = _wfsopen(opt.logPath.c_str(), L"w, ccs=UTF-8", _SH_DENYWR); // others may read it
     g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_inst = inst;
 
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.hInstance = inst;
@@ -566,9 +740,12 @@ static int Run(HINSTANCE inst, const Options& opt) {
     wc.lpfnWndProc = WindowProc;
     wc.lpszClassName = NOTEPOP_WINDOW_CLASS;
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = StripProc;
+    wc.lpszClassName = kStripClass;
+    RegisterClassExW(&wc);
 
-    g_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, NOTEPOP_WINDOW_CLASS, L"Note pop", WS_POPUP, 0,
-                            0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, NOTEPOP_WINDOW_CLASS, L"Note pop", WS_POPUP, 0, 0, 0, 0, nullptr,
+                            nullptr, inst, nullptr);
     if (!g_wnd) {
         cleanup();
         return 2;

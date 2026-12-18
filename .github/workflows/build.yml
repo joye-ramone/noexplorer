@@ -30,6 +30,7 @@ jobs:
           Copy-Item traypop/traycore.exe, traypop/traypop.exe, traypop/traycore.h, `
                     taskpop/taskpop.exe, `
                     notepop/notepop.exe, notepop/notepop.h, `
+                    volpop/volpop.exe, `
                     filedlg/file-dialog-fixed-view.wh.cpp, `
                     README.md, LICENSE $dir
           Compress-Archive -Path "$dir/*" -DestinationPath noexplorer-windows-x64.zip -Force

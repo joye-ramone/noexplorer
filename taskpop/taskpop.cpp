@@ -77,6 +77,9 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shcore.lib")
+// Message boxes and other Windows controls with the current look (Common Controls version 6).
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
+                        "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 static const wchar_t kWindowClass[] = L"TaskPopWindow";
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+Q";

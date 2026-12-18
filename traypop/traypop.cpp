@@ -86,7 +86,9 @@
 //   Only icons that can be clicked are listed. An icon whose program never told
 //   traycore its callback message (it was picked up from an update, or it is
 //   one of Explorer's own, like the volume icon) is left out; the menu's
-//   "Not usable" entry names those.
+//   "Not listed" entry names those.
+//   hide= under [marks] in traypop.ini keeps more icons out: hide=a.exe for all
+//   of a program, hide=a.exe#7 for the one it numbered 7 (--log tells the number).
 //
 // Keyboard
 //   The global hotkey, or starting traypop.exe while it is already running
@@ -121,6 +123,9 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
+// Message boxes and other Windows controls with the current look (Common Controls version 6).
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
+                        "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 static const wchar_t kBarClass[] = L"TrayPopWindow";
 
@@ -149,6 +154,7 @@ struct TrayIcon { // one of traycore's records, plus where this program draws it
     bool showTip = false; // NIF_SHOWTIP: version-4 icon still wants the standard tooltip
     UINT version = 0;
     bool hidden = false;  // NIS_HIDDEN: the program itself does not want it shown
+    bool hiddenByUser = false; // setting [marks] hide=
     std::wstring exe; // file name of the program that owns the icon, "" when unknown
     RECT rc = {};     // clickable area in bar client coordinates (the whole row in list view); empty while hidden
     RECT iconRc = {}; // the icon's own cell inside rc
@@ -166,8 +172,8 @@ struct TrayIcon { // one of traycore's records, plus where this program draws it
     // were picked up from an update instead of being registered with traycore, and
     // for Explorer's own system icons (volume), which Explorer handles internally.
     // traycore keeps such icons, in case a later message supplies the callback;
-    // here they are named in the "Not usable" list of the bar's menu.
-    bool shown() const { return !hidden && callbackMsg != 0; }
+    // here they are named in the "Not listed" part of the bar's menu.
+    bool shown() const { return !hidden && !hiddenByUser && callbackMsg != 0; }
 };
 
 static HINSTANCE g_inst;
@@ -215,6 +221,7 @@ static std::wstring g_iniPath;
 static bool g_markChanges = true;         // setting: mark icons that changed their picture while the list was closed
 static std::vector<std::wstring> g_quiet; // setting: programs whose icons are never marked (lower case file names)
 static std::vector<std::wstring> g_live;   // setting: programs whose icons are always live
+static std::vector<std::wstring> g_hide;   // setting: icons kept out of the list: "a.exe", or "a.exe#7" for one of them
 static std::vector<std::wstring> g_normal; // setting: programs whose icons never become live by themselves
 static UINT g_often = 5;                   // setting: this many changes within a minute make an icon live, 0 = never
 static UINT g_stillSec = 600;              // setting: a live icon that did not change for this long is ordinary again
@@ -700,7 +707,7 @@ static void ReadProgramList(const wchar_t* key, std::vector<std::wstring>* list)
 }
 
 // Settings in [marks]: changed=0 turns the marks off; quiet=, live= and normal=
-// name programs for the three modes; often= and still= say when an icon becomes
+// name programs for the three modes; hide= names icons to keep out of the list; often= and still= say when an icon becomes
 // live by itself and when it stops being live.
 static void ReadOpeners();
 static void ReadListSettings() {
@@ -715,6 +722,7 @@ static void ReadMarkSettings() {
     ReadProgramList(L"quiet", &g_quiet);
     ReadProgramList(L"live", &g_live);
     ReadProgramList(L"normal", &g_normal);
+    ReadProgramList(L"hide", &g_hide);
 }
 
 // The list was opened and closed: the user has seen every mark. Live icons are
@@ -830,6 +838,7 @@ static void SyncIcons() {
                 ic.showTip = (rec.flags & TRAYCORE_SHOWTIP) != 0;
                 ic.hidden = (rec.flags & TRAYCORE_HIDDEN) != 0;
                 ic.version = rec.version;
+                ic.hiddenByUser = InProgramList(g_hide, ic.exe) || InProgramList(g_hide, ic.exe + L"#" + std::to_wstring(ic.id));
                 next.push_back(std::move(ic));
             }
             std::sort(next.begin(), next.end(), [](const TrayIcon& a, const TrayIcon& b) { return a.order < b.order; });
@@ -852,8 +861,15 @@ static void SyncIcons() {
             ic.burst = was->burst;
             ic.burstStart = was->burstStart;
             ic.lastChange = was->lastChange;
+        } else {
+            Log(L"icon: slot %u \"%s\" (%s#%u)%s", ic.slot, RowTitle(ic).c_str(), ic.exe.c_str(), ic.id,
+                ic.shown() ? L"" : L", not listed");
         }
         if (!ic.shown()) {
+            if (ic.changed) { // nor a notice
+                NotePopRemove(g_bar, IconKey(ic));
+                ic.changed = false;
+            }
             if (ic.live) { // an icon that cannot be used has no place in the strip
                 SetLive(&ic, false);
                 --liveCount;
@@ -1175,6 +1191,7 @@ static void EnterKeyMode() {
     if (opened) {
         ReadMarkSettings(); // lists edited in the ini take effect without a restart
         ReadListSettings();
+        SyncIcons(); // hide= may have changed
         ShowPopup();
     }
     g_inviting = true;
@@ -2159,25 +2176,27 @@ static void ShowBarMenu(HWND hwnd) {
                 g_core ? L"Reload icons" : L"Reload icons  (traycore.exe is not running)");
 
     // Debug list: icons traycore has recorded but that are kept out of the list.
-    HMENU unusable = CreatePopupMenu();
-    int unusableCount = 0;
+    HMENU unlisted = CreatePopupMenu();
+    int unlistedCount = 0;
     for (const TrayIcon& ic : g_icons) {
         if (ic.shown()) continue;
         std::wstring line = RowTitle(ic);
         if (!RowExe(ic).empty()) line += L"  -  " + ic.exe;
-        line += ic.callbackMsg ? L"  (hidden by its program)" : L"  (no callback message: clicks cannot be sent)";
+        line += !ic.callbackMsg   ? L"  (no callback message: clicks cannot be sent)"
+                : ic.hiddenByUser ? L"  (hidden by hide= in traypop.ini)"
+                                  : L"  (hidden by its program)";
         for (size_t i = 0; i < line.size(); ++i) { // menu text: "&" underlines, a tab starts a column
             if (line[i] == L'\t') line[i] = L' ';
             if (line[i] == L'&') line.insert(i++, 1, L'&');
         }
-        AppendMenuW(unusable, MF_STRING | MF_GRAYED, 0, line.c_str());
-        ++unusableCount;
+        AppendMenuW(unlisted, MF_STRING | MF_GRAYED, 0, line.c_str());
+        ++unlistedCount;
     }
-    if (unusableCount) {
-        const std::wstring label = L"Not usable (" + std::to_wstring(unusableCount) + L")";
-        AppendMenuW(menu, MF_POPUP, (UINT_PTR)unusable, label.c_str()); // destroyed together with the menu
+    if (unlistedCount) {
+        const std::wstring label = L"Not listed (" + std::to_wstring(unlistedCount) + L")";
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)unlisted, label.c_str()); // destroyed together with the menu
     } else {
-        DestroyMenu(unusable);
+        DestroyMenu(unlisted);
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
