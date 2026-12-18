@@ -70,7 +70,7 @@
 #include <string>
 #include <vector>
 #include "../notepop/notepop.h"
-#include "../tray/traycore.h"
+#include "../traypop/traycore.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")

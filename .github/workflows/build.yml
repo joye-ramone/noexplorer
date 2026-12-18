@@ -27,7 +27,7 @@ jobs:
         run: |
           $dir = 'dist/noexplorer'
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item tray/traycore.exe, tray/trayhost.exe, tray/traycore.h, `
+          Copy-Item traypop/traycore.exe, traypop/trayhost.exe, traypop/traycore.h, `
                     taskpop/taskpop.exe, `
                     notepop/notepop.exe, notepop/notepop.h, `
                     filedlg/file-dialog-fixed-view.wh.cpp, `

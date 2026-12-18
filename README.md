@@ -13,7 +13,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 
 | Part | Replaces | Programs | Folder | State |
 |---|---|---|---|---|
-| Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [tray](tray) | Works, see below |
+| Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [traypop](traypop) | Works, see [Tray](#tray-traypop) |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
 | Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
 | File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works, in daily use through Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
@@ -63,15 +63,20 @@ program per feature keeps each one small, clear, and replaceable without
 touching the others. They may become one program later, once it is known which
 features are worth keeping.
 
-The tray part is described first, then the [task list](#tasks-taskpop), the
+The tray part, [traypop](#tray-traypop), is described first, then the [task list](#tasks-taskpop), the
 [notices](#notices-notepop), and what was found about the taskbar's
 [button extras](#taskbar-button-extras-what-was-found) (progress, overlay
 icons, badges).
 
-# Tray: traycore + trayhost
+# Tray: traypop
 
 A replacement for the notification area. It shows the tray icons in its own
 list, opened with a hotkey and driven with the keyboard.
+
+The tray part is two programs, built from the [traypop](traypop) folder:
+`traycore.exe`, the recorder, and `trayhost.exe`, the list (its source is
+`traypop.cpp`). The programs keep their first names, so the installed copies,
+`trayhost.ini` and the hotkey stay as they were.
 
 It relies on an undocumented Windows mechanism, so a Windows update can break
 it. See [Status](#status) and [Limits](#limits).
@@ -162,7 +167,7 @@ scheduled task at logon.
 **A simple protocol, usable by other tools.** Shared memory for reading and
 window messages for commands; no pipes, no sockets, no serializing. Any 64-bit
 program can open the block and read the icons with a few lines of code. All of
-it is in one header, [traycore.h](tray/traycore.h). See [Using traycore from another
+it is in one header, [traycore.h](traypop/traycore.h). See [Using traycore from another
 program](#using-traycore-from-another-program).
 
 **Icons that cannot be clicked are left out.** An icon without a callback
@@ -172,7 +177,12 @@ named in the "Not usable" entry of the list's menu, for diagnosis.
 
 **The list opens in the middle and closes by itself.** The workflow is: hotkey,
 arrows, Enter, done. So the list appears centred on the monitor of the active
-window and takes the keyboard. A keyboard click closes the list a moment
+window and takes the keyboard. When the active window is the desktop, the
+taskbar or a panel (a tool window, an always-on-top popup, or an always-on-top
+window of the program clicked last, like the panel a tray icon just opened),
+the list goes by the monitor of the mouse pointer instead. An ordinary window
+kept on top (notes, a video) counts as the window you work in.
+A keyboard click closes the list a moment
 later, once the clicked program has the keyboard. The pointer stays where the
 click put it, next to the menu. If the click opened a menu, the keyboard goes
 back to the window you were in when that menu closes; a window the click
@@ -184,12 +194,12 @@ menu and takes the keyboard back afterwards.)
 Needs Visual Studio with the C++ desktop tools (x64). No other dependencies.
 
 ```powershell
-cmd /c ".\tray\build.bat"
+cmd /c ".\traypop\build.bat"
 ```
 
-This makes `traycore.exe`, `trayhost.exe` and `traytest.exe` in the `tray` folder.
+This makes `traycore.exe`, `trayhost.exe` and `traytest.exe` in the `traypop` folder.
 If `traycore.exe` is running *from that folder*, the build cannot replace it;
-close it first with `.\tray\traycore.exe --exit`.
+close it first with `.\traypop\traycore.exe --exit`.
 
 ## Install
 
@@ -207,7 +217,7 @@ rights are needed.
    if (Test-Path "$dir\trayhost.exe") { & "$dir\trayhost.exe" --exit }
    if (Test-Path "$dir\traycore.exe") { & "$dir\traycore.exe" --exit }
    Start-Sleep -Seconds 1
-   Copy-Item .\tray\traycore.exe, .\tray\trayhost.exe, .\tray\traycore.h $dir
+   Copy-Item .\traypop\traycore.exe, .\traypop\trayhost.exe, .\traypop\traycore.h $dir
    ```
 
 2. Create the logon task for the recorder (once). A scheduled task is used
@@ -320,12 +330,97 @@ A few lines under the list name these keys. `hints=0` under `[bar]` in the ini
 hides them.
 
 A keyboard click moves the mouse pointer onto the icon, because many programs
-open their menu at the pointer. The list then closes by itself, about 0.2 s
+open their menu at the pointer, unless that click was seen not to need it.
+`trayhost` learns this per icon and per kind of click: when nothing the click
+opens is at the pointer, the click is marked under `[pointer]` in
+`trayhost.ini` (`pangpa.exe#132#0=0`) and leaves the pointer alone from then
+on. That is a panel that opens far away and is moved, a main window of the
+program, or a click that brings up nothing twice in a row (a switch like mute;
+once could be a program too busy to show its menu in time). If such a click
+later opens a menu at the pointer after all, its own or one shown by a helper
+program, the mark is removed again. Icons whose program name `traycore` could
+not read learn nothing, since they would share keys. The log says for each
+click whether the pointer was moved and
+what was learnt. GlobalProtect and OneDrive no longer move the pointer;
+ShareX's and Bluetooth's menus, which open at the pointer, still do.
+
+The list vanishes on the click itself: it turns fully transparent at once, but
+keeps the keyboard until the clicked program takes it, which that program
+needs to bring its menu or window to the front; keys pressed in that moment are
+ignored. Until the program answers (a menu or panel shows, a window takes the
+keyboard, or nothing came), the normal arrow is the "working in background"
+arrow; then the arrow from before comes back, a copy of it kept at the click,
+so an arrow that another program set (a script that hides or changes it) stays
+too. At most 2 s. While the busy arrow shows, `trayhost.ini` has
+`[state] busy=1`; a `trayhost` that ended in the middle of a click finds it when
+it starts again and reloads your pointer scheme. With GlobalProtect,
+OneDrive and ShareX the busy arrow showed for 15 to 45 ms.
+
+The list then closes for real, about 0.2 s
 after the click (at most 0.6 s when the program does not take the keyboard).
 The icon's menu stays open and keeps the keyboard; when it closes, the
 keyboard goes back to the window you were in. The pointer is not put back
 after a click: it stays where the click put it, next to the menu. A window the
 click (or a menu item) opened keeps the keyboard.
+
+Some programs do not open their menu or panel at the pointer or at their icon,
+but at the taskbar (hidden, at the bottom of the main monitor) or at a place of
+their own. For 1.5 s after a keyboard click, `trayhost` watches for a menu-like
+window the clicked program shows (Windows reports each window it shows, so it
+is moved within about 15 ms): a standard menu, or a borderless popup that
+is not too big.
+
+- Whatever opens at the click (within about 100 px) is left there: a menu at
+  the pointer, standard or home-made (ShareX's opens 39 px below it), or a
+  panel at its icon.
+- A standard menu that opened far from the click is moved so that a corner is
+  at the click, inside the monitor, as if it had opened at the pointer.
+- A panel (any other caught popup) that opened far away is moved to the middle
+  of the monitor the list was on, where the list was. An always-on-top popup
+  counts as a panel even when its style has title bar bits: GlobalProtect's
+  panel is such a dialog, and it opens at the bottom right of the main monitor.
+
+Only the first menu or panel of a click is caught: a submenu, or anything else
+that opens from it, stays where its program puts it. (Before, ShareX's own
+menu was centred and its Capture submenu was moved on top of it.) Each window
+is moved once; if the program moves it again, it is left there.
+The log (`--log`) names every window caught and what happened to it.
+GlobalProtect's and OneDrive's panels now open in the middle of the monitor
+and stay there (OneDrive then keeps that place by itself). A test icon whose
+menu opens at the bottom right of the main monitor had it moved next to the
+click, and a menu that opens at the pointer was left alone. Explorer's
+Bluetooth icon opens a standard menu at the pointer (about 0.6 s after the
+click), which is left there. Not tried yet on a program running as
+administrator (Windows does not let `trayhost` move its windows).
+
+GlobalProtect and OneDrive toggle their panel: a click on the icon while the
+program counts the panel as open closes it. From the list, every second click
+did nothing: GlobalProtect's panel was still open behind the list, and
+OneDrive's had hidden itself while OneDrive still counted it as open. Now:
+
+- A click that brings up nothing within 0.3 s, where the same click on the
+  same icon opened something before (a window, panel or menu of that
+  program), only closed it: `trayhost` sends it once more, which opens it. Twice
+  nothing in a row, and it stops expecting anything from that click. A click
+  that only switches something (mute) never opened anything, so it is never
+  sent twice. Which clicks open something is kept for every icon in
+  `trayhost.ini`, under `[opens]` (`onedrive.exe#501#0=1`: program, icon id,
+  click 0 left / 1 right / 2 double), so switching between icons and restarting
+  `trayhost` forget nothing. GlobalProtect then OneDrive then GlobalProtect then
+  OneDrive, each from a fresh list, opened every time, also right after a
+  restart.
+- A click that hid a main window of the program (one that was on screen
+  before the click, not a menu or panel) is not repeated: that program shows and
+  hides its window by the click, and the click did what you asked.
+- After a click, `trayhost` keeps watching while the panel it opened has the
+  keyboard (not a main window: that is yours from then on). When the panel hides
+  itself and leaves the keyboard on its hidden window, the keyboard goes back to
+  the window you were in.
+
+Checked with a test icon whose panel toggles by its own "open" flag: a panel
+that hides itself after 0.8 s, one that stays open behind the list, and a
+click that opens nothing. The log (`--log`) says "clicking again" each time a
+click is repeated.
 
 In the list, a row's title is the icon's tooltip, its lines joined with
 " | " ("OneDrive - Personal | Backed up and synced"). An icon without a
@@ -423,7 +518,7 @@ comments after a value: they would be read as part of it.
 
 ## Using traycore from another program
 
-Everything is in [traycore.h](tray/traycore.h); include it and nothing else. The
+Everything is in [traycore.h](traypop/traycore.h); include it and nothing else. The
 program must be 64-bit.
 
 ```cpp
@@ -483,7 +578,7 @@ through the list and through `traycore.exe` directly, and checks that the
 expected callbacks arrive. Both programs must be running.
 
 ```powershell
-.\tray\traytest.exe
+.\traypop\traytest.exe
 ```
 
 - `--ui "ARGS"` also closes and restarts the list (with the arguments it is
@@ -562,16 +657,16 @@ Not checked yet:
 
 | File | |
 |---|---|
-| [traycore.h](tray/traycore.h) | The protocol: shared memory layout and commands |
-| [traycore.cpp](tray/traycore.cpp) | The recorder |
-| [trayhost.cpp](tray/trayhost.cpp) | The list |
-| [traytest.cpp](tray/traytest.cpp) | End-to-end test |
-| [build.bat](tray/build.bat) | Builds all three programs |
+| [traycore.h](traypop/traycore.h) | The protocol: shared memory layout and commands |
+| [traycore.cpp](traypop/traycore.cpp) | The recorder |
+| [traypop.cpp](traypop/traypop.cpp) | The list (`trayhost.exe`) |
+| [traytest.cpp](traypop/traytest.cpp) | End-to-end test |
+| [build.bat](traypop/build.bat) | Builds all three programs |
 
 The other parts are one source file each: [taskpop.cpp](taskpop/taskpop.cpp)
 with its [build.bat](taskpop/build.bat), and
 [notepop.cpp](notepop/notepop.cpp) with [notepop.h](notepop/notepop.h) (the
-protocol for senders) and its [build.bat](notepop/build.bat). `trayhost.cpp`
+protocol for senders) and its [build.bat](notepop/build.bat). `traypop.cpp`
 and `taskpop.cpp` include `notepop.h`, and `taskpop.cpp` includes
 `traycore.h`, straight from the other folders.
 
@@ -610,7 +705,7 @@ is done and goes away. There is no state to clean up and no window to forget
 on the screen.
 
 **No recorder of its own.** The task list needs none, and it works whether or
-not the tray part is running. It only reads `traycore`'s records for the
+not traypop is running. It only reads `traycore`'s records for the
 progress and overlay icons of its rows; without `traycore` those are missing
 and everything else is the same.
 
@@ -698,7 +793,7 @@ again).
   and to the log. For a store app it is the app's own process, not the
   `ApplicationFrameHost.exe` that owns the window frame.
 - **Tray:** each record has the process id and the file name;
-  `TrayCoreProgramPath()` in [traycore.h](tray/traycore.h) gives the full path.
+  `TrayCoreProgramPath()` in [traycore.h](traypop/traycore.h) gives the full path.
   A process of another account cannot be opened (the NVIDIA icon belongs to a
   helper that runs as SYSTEM in the user's session). For such a process
   traycore takes the file name from the system's process list, and the full
@@ -836,7 +931,7 @@ and Explorer's taskbar showed no progress or overlay icons.)
 
 - It names a window of its own in `TaskbandHWND`, records progress and the
   overlay icon per window in a second block of shared memory
-  (`TrayCoreTasks` in [traycore.h](tray/traycore.h)), and passes every call on
+  (`TrayCoreTasks` in [traycore.h](traypop/traycore.h)), and passes every call on
   to the window Explorer's taskbar names. A shared text gets a handle of
   Explorer's own for the length of the call.
 - `taskpop` reads the records and shows them in its rows.

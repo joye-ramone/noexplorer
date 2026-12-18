@@ -1,4 +1,4 @@
-// trayhost.cpp - shows the notification-area ("system tray") icons in a list of its
+// traypop.cpp (builds trayhost.exe) - shows the notification-area ("system tray") icons in a list of its
 // own, for Windows 10/11 with the taskbar hidden.
 //
 // How it works
@@ -32,6 +32,12 @@
 //   After a mouse click that opens the icon's menu the bar stays open, and
 //   takes the keyboard back when that menu closes. A click that opens a window
 //   (or any other window getting the keyboard) closes the bar by itself.
+//   The first menu or panel that a keyboard click opens far from the click
+//   (programs place them by the hidden taskbar, or by a place of their own) is
+//   moved: a standard menu next to the icon's place in the bar, as if it had
+//   opened at the pointer, anything else (a panel) to the middle of the
+//   monitor. What opens at the click, and what opens after the first (a
+//   submenu), stays where its program puts it.
 //   Tab closes the list and opens taskpop's list of windows in its place, when
 //   taskpop.exe is running (without it Tab selects the next icon).
 //   Under the list a few lines name these keys; [bar] hints=0 in trayhost.ini
@@ -118,7 +124,7 @@
 
 static const wchar_t kBarClass[] = L"TrayHostBar";
 
-enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4, kTimerClickClose = 8, kTimerAfterClick = 16 };
+enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4, kTimerClickClose = 8, kTimerAfterClick = 16, kTimerCatch = 32, kTimerBusy = 64 };
 enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104 };
 enum { kHotkeyId = 1 };
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+B";
@@ -696,7 +702,11 @@ static void ReadProgramList(const wchar_t* key, std::vector<std::wstring>* list)
 // Settings in [marks]: changed=0 turns the marks off; quiet=, live= and normal=
 // name programs for the three modes; often= and still= say when an icon becomes
 // live by itself and when it stops being live.
-static void ReadListSettings() { g_hints = GetPrivateProfileIntW(L"bar", L"hints", 1, g_iniPath.c_str()) != 0; }
+static void ReadOpeners();
+static void ReadListSettings() {
+    g_hints = GetPrivateProfileIntW(L"bar", L"hints", 1, g_iniPath.c_str()) != 0;
+    ReadOpeners();
+}
 
 static void ReadMarkSettings() {
     g_markChanges = GetPrivateProfileIntW(L"marks", L"changed", 1, g_iniPath.c_str()) != 0;
@@ -1062,16 +1072,86 @@ static bool ActivateBar() {
 
 // Popup mode: opens the bar in the middle of the monitor the user is working on,
 // and remembers where the mouse pointer is so that closing can put it back.
+// ---------------------------------------------------------------------------
+// Right after a keyboard click
+// ---------------------------------------------------------------------------
+// The list vanishes on the click: it becomes fully transparent (and so also lets
+// the mouse through) but keeps the keyboard until the clicked program takes it,
+// which that program needs to bring its menu or window to the front. Closing it
+// for real follows as before (OnClickCloseTimer). Keys pressed meanwhile are ignored.
+static bool g_clickHidden = false;
+
+static void HideAtOnce() {
+    if (g_clickHidden) return;
+    SetWindowLongW(g_bar, GWL_EXSTYLE, GetWindowLongW(g_bar, GWL_EXSTYLE) | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(g_bar, 0, 0, LWA_ALPHA);
+    g_clickHidden = true;
+}
+
+// After the list is really hidden: an ordinary window again for its next opening.
+static void UndoHideAtOnce() {
+    if (!g_clickHidden) return;
+    SetWindowLongW(g_bar, GWL_EXSTYLE, GetWindowLongW(g_bar, GWL_EXSTYLE) & ~WS_EX_LAYERED);
+    g_clickHidden = false;
+}
+
+// Until the clicked program answers (its menu or panel shows, a window takes the
+// keyboard, or nothing came), the normal arrow is the "working in background"
+// arrow, at most 2 s. Then the arrow from before comes back: a copy of it is kept,
+// so that an arrow another program set (a script that hides or changes it) stays.
+// [state] busy=1 in the ini while it shows: a trayhost that ended in the middle
+// reloads the pointer scheme when it starts again.
+static bool g_busy = false;
+static HCURSOR g_arrowBefore = nullptr;
+static const DWORD kNormalCursor = 32512; // OCR_NORMAL
+
+static void SetBusy(bool on, const wchar_t* why) {
+    if (on == g_busy) return;
+    if (on) {
+        const HCURSOR busy = CopyCursor(LoadCursorW(nullptr, IDC_APPSTARTING));
+        g_arrowBefore = CopyCursor(LoadCursorW(nullptr, IDC_ARROW)); // the arrow as it is now
+        if (!busy || !g_arrowBefore || !SetSystemCursor(busy, kNormalCursor)) {
+            if (busy) DestroyCursor(busy); // SetSystemCursor owns it only when it succeeds
+            if (g_arrowBefore) DestroyCursor(g_arrowBefore);
+            g_arrowBefore = nullptr;
+            Log(L"busy pointer: could not be set");
+            return;
+        }
+        WritePrivateProfileStringW(L"state", L"busy", L"1", g_iniPath.c_str());
+        SetTimer(g_bar, kTimerBusy, 2000, nullptr);
+    } else {
+        KillTimer(g_bar, kTimerBusy);
+        if (!SetSystemCursor(g_arrowBefore, kNormalCursor)) {
+            DestroyCursor(g_arrowBefore);
+            SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+        }
+        g_arrowBefore = nullptr;
+        WritePrivateProfileStringW(L"state", nullptr, nullptr, g_iniPath.c_str());
+    }
+    g_busy = on;
+    Log(L"busy pointer %s (%s)", on ? L"on" : L"off", why);
+}
+
+static bool WindowOfProgram(HWND h, DWORD pid);
+
 static void ShowPopup() {
     KillTimer(g_bar, kTimerAfterClick); // a watch from the last keyboard click: the list is back now
+    SetBusy(false, L"the list opens");
     GetCursorPos(&g_cursorBefore);
     g_cursorMoved = false;
     g_userMoved = false;
     // "Working on" is the monitor of the active window. The desktop and the taskbar
     // are active when nothing else is; they say nothing, so then go by the pointer.
+    // So does a panel, like the one a tray icon just opened (GlobalProtect's sits at
+    // the bottom of the main monitor, wherever the user is working): a tool window,
+    // or an always-on-top popup or window of the program clicked last. An ordinary
+    // window kept on top (notes, a video) is a place of work like any other.
     HMONITOR mon = nullptr;
     const HWND fg = GetForegroundWindow();
-    if (fg && fg != g_bar && IsWindowVisible(fg) && !IsIconic(fg)) {
+    const LONG fgEx = fg ? GetWindowLongW(fg, GWL_EXSTYLE) : 0, fgStyle = fg ? GetWindowLongW(fg, GWL_STYLE) : 0;
+    const bool panel = (fgEx & WS_EX_TOOLWINDOW) ||
+                       ((fgEx & WS_EX_TOPMOST) && ((fgStyle & WS_POPUP) || WindowOfProgram(fg, g_lastClickPid)));
+    if (fg && fg != g_bar && IsWindowVisible(fg) && !IsIconic(fg) && !panel) {
         wchar_t cls[64] = L"";
         GetClassNameW(fg, cls, ARRAYSIZE(cls));
         if (wcscmp(cls, L"Progman") != 0 && wcscmp(cls, L"WorkerW") != 0 && wcscmp(cls, L"Shell_TrayWnd") != 0 &&
@@ -1231,6 +1311,8 @@ static void HidePopup(bool afterClick = false) {
     GetCursorPos(&now);
     SetHover(-1, now);
     ShowWindow(g_bar, SW_HIDE);
+    UndoHideAtOnce();
+    if (!afterClick) SetBusy(false, L"the list closed");
     if (afterClick) {
         Log(L"popup: closed after a keyboard click, foreground=%p, pointer stays at the icon", GetForegroundWindow());
         g_cursorMoved = false;
@@ -1324,20 +1406,125 @@ static void OnRegainTimer() {
     if (g_lastClickPid) AllowSetForegroundWindow(g_lastClickPid);
 }
 
+static void ClickSelection(ClickKind kind, bool again = false);
+static bool CaughtAnything();
+static bool ClickHidWindow();
+static bool IsCaught(HWND h);
+static ClickKind g_keyClickKind;      // the last keyboard click
+static UINT g_keyClickId;             // its icon: g_keyClickHwnd and this id
+static bool g_keyClickAgain = false;  // it was the repeat of a click that brought up nothing
+static std::wstring g_keyClickExe;     // program of its icon, lower case
+// Keyboard clicks that opened something of the clicked program (a window, a panel
+// or a menu), for every icon: "onedrive.exe#501#0" is program, icon id and click
+// (0 left, 1 right, 2 double). Kept in trayhost.ini under [opens], so that neither
+// switching between icons nor a restart of trayhost forgets one.
+static std::vector<std::wstring> g_openers;
+// Keyboard clicks that do not need the mouse pointer on the icon: nothing they
+// opened was at the pointer (a switch like mute, a main window, a panel far away).
+// trayhost.ini, [pointer], "key=0". A click not listed gets the pointer moved.
+static std::vector<std::wstring> g_noPointer;
+
+// "" when the program is not known: icons of unknown programs would share keys
+// ("#1#0"), so nothing is learnt for them.
+static std::wstring OpenerKey(const std::wstring& exe, UINT id, ClickKind kind) {
+    if (exe.empty()) return std::wstring();
+    wchar_t key[160];
+    swprintf_s(key, L"%s#%u#%d", exe.c_str(), id, (int)kind);
+    return key;
+}
+
+static void ReadKeys(const wchar_t* section, std::vector<std::wstring>* keys) {
+    keys->clear();
+    std::vector<wchar_t> buf(16384);
+    const DWORD n = GetPrivateProfileSectionW(section, buf.data(), (DWORD)buf.size(), g_iniPath.c_str());
+    for (const wchar_t* p = buf.data(); p < buf.data() + n && *p; p += wcslen(p) + 1) {
+        std::wstring line = p;
+        const size_t eq = line.find(L'=');
+        keys->push_back(eq == std::wstring::npos ? line : line.substr(0, eq));
+    }
+}
+
+static void ReadOpeners() {
+    ReadKeys(L"opens", &g_openers);
+    ReadKeys(L"pointer", &g_noPointer);
+}
+
+static void SetNoPointer(const std::wstring& key, bool no, const wchar_t* why) {
+    const auto it = std::find(g_noPointer.begin(), g_noPointer.end(), key);
+    if (no == (it != g_noPointer.end())) {
+        Log(L"pointer: %s %s (%s)", key.c_str(), no ? L"still not needed" : L"still needed", why);
+        return;
+    }
+    if (no) g_noPointer.push_back(key);
+    else g_noPointer.erase(it);
+    WritePrivateProfileStringW(L"pointer", key.c_str(), no ? L"0" : nullptr, g_iniPath.c_str());
+    Log(L"pointer: %s learned: %s (%s)", key.c_str(), no ? L"not needed" : L"needed", why);
+}
+
+static void SetOpener(const std::wstring& key, bool opens) {
+    if (key.empty()) return;
+    const auto it = std::find(g_openers.begin(), g_openers.end(), key);
+    if (opens == (it != g_openers.end())) return;
+    if (opens) g_openers.push_back(key);
+    else g_openers.erase(it);
+    WritePrivateProfileStringW(L"opens", key.c_str(), opens ? L"1" : nullptr, g_iniPath.c_str());
+    Log(L"opens: %s %s", key.c_str(), opens ? L"opens something" : L"forgotten (twice nothing)");
+}
+
+// A window of this program. (Its icon window is hidden and never has the keyboard.)
+static bool WindowOfProgram(HWND h, DWORD pid) {
+    if (!h || !pid || !IsWindow(h)) return false;
+    DWORD owner = 0;
+    GetWindowThreadProcessId(h, &owner);
+    return owner == pid;
+}
+
 // A moment after a keyboard click: closes the list once the clicked program has
 // taken the keyboard (for its menu or a window), or after 0.6 s when it did not.
+// GlobalProtect and OneDrive toggle their panel, and the second click from the list
+// finds the panel "open" (still open behind the list, or hidden by itself while the
+// program still counts it as open): it only closes it, and nothing comes up. So a
+// click that brings up nothing, where the same click on the same icon opened
+// something last time, is sent once more. An icon whose click only switches
+// something (mute) never opened anything and is clicked once.
 static void OnClickCloseTimer() {
     const ULONGLONG waited = GetTickCount64() - g_keyClickAt;
-    const bool taken = GetForegroundWindow() != g_bar;
-    if (waited < 150 || (!taken && waited < 600)) return;
+    const HWND fg = GetForegroundWindow();
+    const bool taken = fg != g_bar;
+    const std::wstring key = OpenerKey(g_keyClickExe, g_keyClickId, g_keyClickKind);
+    const bool opener = !key.empty() && std::find(g_openers.begin(), g_openers.end(), key) != g_openers.end();
+    // A click known to open something shows it within a few ms (OneDrive and
+    // GlobalProtect: under 20): when nothing came after 0.3 s, it is not coming.
+    if (waited < 150 || (!taken && waited < (opener ? 300u : 600u))) return;
     KillTimer(g_bar, kTimerClickClose);
+    if (taken && (WindowOfProgram(fg, g_lastClickPid) || CaughtAnything())) {
+        SetOpener(key, true);
+    } else if (!taken && opener) {
+        if (ClickHidWindow()) {
+            // It shows and hides its main window, and this click hid it: done.
+            Log(L"click: it hid its window, not clicked again");
+        } else if (!g_keyClickAgain && PopupMode() && g_shown && g_keyMode) {
+            Log(L"click: nothing came up, but this click opened something last time (it only closed it): clicking again");
+            ClickSelection(g_keyClickKind, true);
+            return;
+        } else {
+            SetOpener(key, false); // twice nothing: it does not open anything any more
+        }
+    }
+    // A window has the keyboard, or nothing came: that is the answer. A hidden window
+    // of the program has it: its menu is on the way (Explorer's take 0.6 s).
+    if (!taken) SetBusy(false, L"nothing came");
+    else if (IsRealWindow(fg)) SetBusy(false, L"a window has the keyboard");
     if (PopupMode() && g_shown) HidePopup(true);
 }
 
 // After the list closed on a keyboard click: waits while the clicked program shows
-// a menu. When no menu is left (two ticks in a row), the keyboard goes back to the
-// window from before the list, unless a real window has it (a window the click or
-// a menu item opened, or one the user went to).
+// a menu, or while a window of it (a panel like OneDrive's) has the keyboard. When
+// neither is left (two ticks in a row), the keyboard goes back to the window from
+// before the list, unless a real window has it (a window the click or a menu item
+// opened, or one the user went to). A panel that hides itself keeps the keyboard
+// on its now hidden window; left there, the user would type into nothing, and the
+// next list would open over it, which makes OneDrive ignore the next click.
 static void OnAfterClickTimer() {
     static int quietTicks = 0;
     if (g_shown) { // the list was opened again
@@ -1347,7 +1534,8 @@ static void OnAfterClickTimer() {
     }
     const HWND fg = GetForegroundWindow();
     const bool real = fg && fg != g_bar && IsRealWindow(fg);
-    const bool menu = (fg && fg != g_bar && (real ? InMenuMode(fg) : ForegroundShowsMenu(fg))) ||
+    const bool panel = real && IsCaught(fg); // the panel the click opened (a main window is not waited for)
+    const bool menu = panel || (fg && fg != g_bar && (real ? InMenuMode(fg) : ForegroundShowsMenu(fg))) ||
                       (g_keyClickHwnd && IsWindow(g_keyClickHwnd) && InMenuMode(g_keyClickHwnd));
     if (menu) {
         quietTicks = 0;
@@ -1389,19 +1577,323 @@ static void MoveSelection(int dir) {
     UpdateKeyTip();
 }
 
-// Clicks the selected icon the same way the mouse would.
-static void ClickSelection(ClickKind kind) {
+// ---------------------------------------------------------------------------
+// Catching the menu or panel of a keyboard click
+// ---------------------------------------------------------------------------
+// A program places its icon menu or panel at the mouse pointer, at its icon (both
+// are the list's place), at the taskbar (hidden, at the bottom of the primary
+// monitor) or at a place of its own. For 1.5 s after a keyboard click, a menu-like
+// window that the clicked program shows anew, far from the click, is moved next to
+// it: its corner at the click, as a menu opened at the pointer would be, kept on
+// the monitor. Each window is moved once; when the program moves it again, it is
+// left where the program wants it (logged).
+
+struct Caught {
+    HWND h;
+    POINT to;          // where it was moved, when it was moved
+    bool moved;
+    ULONGLONG checkAt; // when to see whether it stayed there; 0 = done
+};
+static DWORD g_catchPid;
+static ULONGLONG g_catchUntil;
+static POINT g_catchAt;
+static RECT g_catchArea;
+static std::vector<HWND> g_catchBefore; // the program's windows that were visible before the click
+static std::vector<HWND> g_catchBeforeMain; // of those, the ordinary windows (not menus or panels)
+static std::vector<Caught> g_caught;
+
+static void VisibleWindowsOf(DWORD pid, std::vector<HWND>* out) {
+    struct Ctx {
+        DWORD pid;
+        std::vector<HWND>* out;
+    } ctx = {pid, out};
+    out->clear();
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            Ctx* c = (Ctx*)lp;
+            DWORD p = 0;
+            GetWindowThreadProcessId(h, &p);
+            if (p == c->pid && IsWindowVisible(h)) c->out->push_back(h);
+            return TRUE;
+        },
+        (LPARAM)&ctx);
+}
+
+// A standard menu, or a borderless (or always-on-top) popup of reasonable size: a
+// home-made menu or a panel. Not an ordinary window with a title bar, a tooltip or
+// a full-screen overlay.
+static bool IsMenuLike(HWND h, wchar_t* cls, int clsSize) {
+    cls[0] = 0;
+    GetClassNameW(h, cls, clsSize);
+    if (!wcscmp(cls, L"#32768")) return true;
+    if (!wcscmp(cls, L"tooltips_class32") || !wcscmp(cls, L"SysShadow")) return false;
+    const LONG style = GetWindowLongW(h, GWL_STYLE), ex = GetWindowLongW(h, GWL_EXSTYLE);
+    if (!(style & WS_POPUP)) return false;
+    // GlobalProtect's panel is a dialog with title bar bits (it draws none): an
+    // always-on-top popup counts as a panel all the same.
+    if ((style & WS_CAPTION) == WS_CAPTION && !(ex & WS_EX_TOPMOST)) return false;
+    RECT r;
+    if (!GetWindowRect(h, &r) || IsRectEmpty(&r)) return false;
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT& m = mi.rcMonitor;
+    return (r.right - r.left) * 4 < (m.right - m.left) * 3 && (r.bottom - r.top) * 4 < (m.bottom - m.top) * 3;
+}
+
+static void CatchWindow(HWND h, ULONGLONG now);
+static void CatchOtherWindow(HWND h);
+static HWINEVENTHOOK g_catchHook;
+
+// Windows reports each window the clicked program shows, as it shows it, so that
+// it is moved before much of it is seen. The timer looks as well, for anything
+// the report missed. For a click without the pointer, every program is heard:
+// a menu at the pointer shown by a helper program says the pointer is needed.
+static void CALLBACK OnShowEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObject, LONG idChild, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !h || GetAncestor(h, GA_ROOT) != h) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now > g_catchUntil || !IsWindowVisible(h)) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == g_catchPid) CatchWindow(h, now);
+    else CatchOtherWindow(h);
+}
+
+static void StopCatchHook() {
+    if (g_catchHook) UnhookWinEvent(g_catchHook);
+    g_catchHook = nullptr;
+}
+
+// What the click being caught teaches about the mouse pointer (SetNoPointer).
+static std::wstring g_catchKey;       // the click: program, icon id, kind
+static bool g_catchPointerMoved;      // the pointer was put on the icon for it
+static POINT g_catchPointer;          // where the pointer was at the click
+static bool g_catchLearned;           // learnt already (once per click)
+
+// Clicks that brought up no menu or panel once, with the pointer moved. A second
+// time in a row says the pointer is not needed; once can be a program too busy to
+// show its menu in time.
+static std::vector<std::wstring> g_nothingOnce;
+
+static void LearnPointer(bool needed, const wchar_t* why) {
+    if (g_catchLearned || g_catchKey.empty()) return;
+    g_catchLearned = true;
+    const auto once = std::find(g_nothingOnce.begin(), g_nothingOnce.end(), g_catchKey);
+    if (once != g_nothingOnce.end()) g_nothingOnce.erase(once);
+    SetNoPointer(g_catchKey, !needed, why);
+}
+
+// The click showed no menu or panel within the catch time.
+static void LearnFromNoMenu() {
+    if (g_catchLearned || g_catchKey.empty()) return;
+    const HWND fg = GetForegroundWindow();
+    if (fg != g_prevForeground && IsRealWindow(fg) && WindowOfProgram(fg, g_catchPid)) {
+        LearnPointer(false, L"it brought up a window");
+        return;
+    }
+    if (!g_catchPointerMoved) { // already not needed, and nothing says otherwise
+        g_catchLearned = true;
+        return;
+    }
+    if (std::find(g_nothingOnce.begin(), g_nothingOnce.end(), g_catchKey) == g_nothingOnce.end()) {
+        g_catchLearned = true;
+        g_nothingOnce.push_back(g_catchKey);
+        Log(L"pointer: %s brought up no menu or panel; the next time too and it is not needed", g_catchKey.c_str());
+        return;
+    }
+    LearnPointer(false, L"twice no menu or panel: a switch, or nothing");
+}
+
+// Within the slack of a window's rectangle: "at" that place.
+static bool CloseTo(const RECT& r, POINT p) {
+    const int slack = Scale(100); // ShareX's menu opens 39 px below the click
+    return p.x >= r.left - slack && p.x <= r.right + slack && p.y >= r.top - slack && p.y <= r.bottom + slack;
+}
+
+static void StartCatch(DWORD pid, POINT at, const std::wstring& key, bool pointerMoved, POINT pointer) {
+    // Nothing of the click before stays: an icon without a program to watch learns
+    // nothing and catches nothing.
+    StopCatchHook();
+    KillTimer(g_bar, kTimerCatch);
+    g_caught.clear();
+    g_catchBefore.clear();
+    g_catchBeforeMain.clear();
+    g_catchKey.clear();
+    g_catchLearned = true;
+    g_catchUntil = 0;
+    g_catchPid = 0;
+    if (!pid || pid == GetCurrentProcessId()) return;
+    g_catchKey = key;
+    g_catchPointerMoved = pointerMoved;
+    g_catchPointer = pointer;
+    g_catchLearned = false;
+    g_catchHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnShowEvent, pointerMoved ? pid : 0, 0,
+                                  WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_catchPid = pid;
+    g_catchAt = at;
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi);
+    g_catchArea = mi.rcWork;
+    VisibleWindowsOf(pid, &g_catchBefore);
+    for (HWND h : g_catchBefore) {
+        wchar_t cls[64];
+        if (IsRealWindow(h) && !IsMenuLike(h, cls, ARRAYSIZE(cls))) g_catchBeforeMain.push_back(h);
+    }
+    g_catchUntil = GetTickCount64() + 1500;
+    SetTimer(g_bar, kTimerCatch, 30, nullptr);
+}
+
+// A window of another program shown during a click without the pointer: a menu at
+// the pointer means the clicked program has a helper show its menu there.
+static void CatchOtherWindow(HWND h) {
+    if (g_catchLearned || g_catchPointerMoved) return;
+    wchar_t cls[64];
+    if (!IsMenuLike(h, cls, ARRAYSIZE(cls))) return;
+    RECT r;
+    if (!GetWindowRect(h, &r) || !CloseTo(r, g_catchPointer)) return;
+    Log(L"catch: \"%s\" %p of another program opened at the pointer", cls, h);
+    LearnPointer(true, L"a menu of another program opened at the pointer");
+}
+
+// A main window of the clicked program that was on screen before the click and is
+// not any more: the click hid it.
+static bool ClickHidWindow() {
+    return std::any_of(g_catchBeforeMain.begin(), g_catchBeforeMain.end(),
+                       [](HWND h) { return IsWindow(h) && !IsRealWindow(h); });
+}
+
+static bool IsCaught(HWND h) {
+    return std::any_of(g_caught.begin(), g_caught.end(), [h](const Caught& c) { return c.h == h; });
+}
+
+// A window the clicked program has just shown: moved next to the click when it is a
+// menu or panel that opened far from it.
+static void CatchWindow(HWND h, ULONGLONG now) {
+    // Only the first menu or panel of a click: what opens from it (ShareX's Capture
+    // submenu, a standard submenu) belongs where its program puts it.
+    if (!g_caught.empty()) return;
+    if (std::find(g_catchBefore.begin(), g_catchBefore.end(), h) != g_catchBefore.end()) return;
+    if (std::any_of(g_caught.begin(), g_caught.end(), [h](const Caught& c) { return c.h == h; })) return;
+    wchar_t cls[64];
+    if (!IsMenuLike(h, cls, ARRAYSIZE(cls))) return;
+    SetBusy(false, L"a menu or panel showed");
+    RECT r;
+    GetWindowRect(h, &r);
+    const int w = r.right - r.left, ht = r.bottom - r.top;
+    Caught c = {h, {r.left, r.top}, false, 0};
+    const RECT& a = g_catchArea;
+    // Whatever opened at the click is where it belongs: a menu at the pointer (a
+    // standard one, or a home-made one like ShareX's), or a panel at its icon.
+    if (CloseTo(r, g_catchAt)) {
+        Log(L"catch: \"%s\" %p opened at the click (%ld,%ld %dx%d), left there", cls, h, r.left, r.top, w, ht);
+        g_caught.push_back(c);
+        // With the pointer there it may have gone by the pointer; without it, it went
+        // by its icon's place.
+        if (g_catchPointerMoved) LearnPointer(true, L"it opened at the pointer");
+        else LearnPointer(false, L"it opened at its icon without the pointer");
+        return;
+    }
+    // Far from the click. At the pointer, left elsewhere for this click: the program
+    // needs it after all. Anywhere else: it goes by a place of its own.
+    if (!g_catchPointerMoved && CloseTo(r, g_catchPointer)) LearnPointer(true, L"it opened at the pointer, away from the list");
+    else LearnPointer(false, L"it opened far from the pointer");
+    int x, y;
+    if (!wcscmp(cls, L"#32768")) {
+        // A standard menu far away goes to the click: corner at the click, flipped
+        // to the left or upwards when it would not fit.
+        x = g_catchAt.x, y = g_catchAt.y;
+        if (x + w > a.right) x = g_catchAt.x - w;
+        if (y + ht > a.bottom) y = g_catchAt.y - ht;
+    } else {
+        // A panel far away (GlobalProtect's sits at the bottom of the main monitor)
+        // goes to the middle of the monitor, where the list was.
+        x = (a.left + a.right - w) / 2;
+        y = (a.top + a.bottom - ht) / 2;
+    }
+    x = std::max((int)a.left, std::min(x, (int)a.right - w));
+    y = std::max((int)a.top, std::min(y, (int)a.bottom - ht));
+    // Listed before the move, so that nothing else counts as the first. The move is
+    // asked for without waiting: a program that hangs right after showing its panel
+    // does not hang trayhost. The check 400 ms later says whether it happened.
+    const size_t i = g_caught.size();
+    g_caught.push_back(c);
+    const BOOL ok = SetWindowPos(h, nullptr, x, y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    Log(L"catch: \"%s\" %p opened at %ld,%ld %dx%d, moving to %d,%d%s", cls, h, r.left, r.top, w, ht, x, y,
+        ok ? L"" : L": refused");
+    g_caught[i].to = {x, y};
+    g_caught[i].moved = ok != FALSE;
+    g_caught[i].checkAt = ok ? now + 400 : 0;
+}
+
+static void OnCatchTimer() {
+    const ULONGLONG now = GetTickCount64();
+    if (now <= g_catchUntil) {
+        std::vector<HWND> visible;
+        VisibleWindowsOf(g_catchPid, &visible);
+        for (HWND h : visible) CatchWindow(h, now);
+    }
+    bool pending = false;
+    for (Caught& c : g_caught) {
+        if (!c.checkAt) continue;
+        if (now < c.checkAt) {
+            pending = true;
+            continue;
+        }
+        c.checkAt = 0;
+        RECT r;
+        if (!IsWindow(c.h) || !IsWindowVisible(c.h) || !GetWindowRect(c.h, &r)) {
+            Log(L"catch: %p closed", c.h);
+        } else if (r.left == c.to.x && r.top == c.to.y) {
+            Log(L"catch: %p stays where it was moved", c.h);
+        } else {
+            Log(L"catch: %p was moved again by its program, to %ld,%ld", c.h, r.left, r.top);
+        }
+    }
+    if (now > g_catchUntil) {
+        StopCatchHook();
+        LearnFromNoMenu();
+        SetBusy(false, L"no menu or panel came");
+    }
+    if (now > g_catchUntil && !pending) KillTimer(g_bar, kTimerCatch);
+}
+
+// The click being watched made its program show a menu-like window.
+static bool CaughtAnything() { return !g_caught.empty(); }
+
+// Clicks the selected icon the same way the mouse would. "again": the repeat of a
+// click that only closed the program's open panel (OnClickCloseTimer).
+static void ClickSelection(ClickKind kind, bool again) {
     if (!SelectionValid()) return;
+    g_keyClickKind = kind;
+    g_keyClickId = g_icons[g_sel].id;
+    g_keyClickExe = g_icons[g_sel].exe;
+    for (wchar_t& ch : g_keyClickExe) ch = (wchar_t)towlower(ch);
+    g_keyClickAgain = again;
     const RECT rc = g_icons[g_sel].iconRc;
     const POINT client = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
-    // Many programs open their menu at the mouse position, so put the mouse on the icon.
     POINT screen = client;
     ClientToScreen(g_bar, &screen);
+    // Many programs open their menu at the mouse position, so the mouse goes on the
+    // icon, unless this click was seen not to need it (SetNoPointer).
+    const std::wstring key = OpenerKey(g_keyClickExe, g_keyClickId, kind);
+    const bool usePointer = key.empty() || std::find(g_noPointer.begin(), g_noPointer.end(), key) == g_noPointer.end();
     NoteUserMouse();
-    SetCursorPos(screen.x, screen.y);
-    GetCursorPos(&g_cursorSet); // read back: the system may adjust the position
-    g_cursorMoved = true;
+    if (usePointer) {
+        SetCursorPos(screen.x, screen.y);
+        GetCursorPos(&g_cursorSet); // read back: the system may adjust the position
+        g_cursorMoved = true;
+    }
+    POINT pointer;
+    GetCursorPos(&pointer);
+    Log(L"click %s: pointer %s", key.empty() ? L"(program not known)" : key.c_str(), usePointer ? L"put on the icon" : L"left where it is (not needed)");
     g_keyClickHwnd = g_icons[g_sel].hwnd;
+    StartCatch(g_icons[g_sel].pid, screen, key, usePointer, pointer);
+    if (PopupMode() && g_shown) {
+        HideAtOnce();
+        SetBusy(true, key.c_str());
+    }
     switch (kind) {
     case kClickLeft:
         ForwardButton(WM_LBUTTONDOWN, client);
@@ -1426,7 +1918,7 @@ static void ClickSelection(ClickKind kind) {
 }
 
 static void OnKeyDown(WPARAM vk, LPARAM lp) {
-    if (!g_keyMode) return;
+    if (!g_keyMode || g_clickHidden) return; // after a click the list is gone already
     const bool repeat = (lp & 0x40000000) != 0;
     const bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
     switch (vk) {
@@ -1927,6 +2419,10 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnClickCloseTimer();
         } else if (wp == kTimerAfterClick) {
             OnAfterClickTimer();
+        } else if (wp == kTimerCatch) {
+            OnCatchTimer();
+        } else if (wp == kTimerBusy) {
+            SetBusy(false, L"no answer within 2 s");
         }
         return 0;
 
@@ -1944,6 +2440,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        SetBusy(false, L"exit");
         PostQuitMessage(0);
         return 0;
     }
@@ -2053,6 +2550,11 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
     wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
 
+    // A busy pointer left behind by a trayhost that ended in the middle of a click.
+    if (GetPrivateProfileIntW(L"state", L"busy", 0, g_iniPath.c_str())) {
+        SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+        WritePrivateProfileStringW(L"state", nullptr, nullptr, g_iniPath.c_str());
+    }
     g_bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kBarClass, L"Tray host", WS_POPUP, 0, 0,
                             0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_bar) {
