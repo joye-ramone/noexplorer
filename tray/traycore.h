@@ -196,9 +196,18 @@ inline DWORD TrayCoreProgramPath(DWORD pid, WCHAR* path, DWORD capacity) {
     return length;
 }
 
+// True when "size" bytes from "p" are mapped: a block of the right name that
+// somebody else made smaller must not be read past its end.
+inline bool TrayCoreMapped(const void* p, SIZE_T size) {
+    MEMORY_BASIC_INFORMATION mbi;
+    return p && VirtualQuery(p, &mbi, sizeof(mbi)) &&
+           (const BYTE*)mbi.BaseAddress + mbi.RegionSize >= (const BYTE*)p + size;
+}
+
 // Copies the shared records. Returns false when the memory is not traycore's, or
 // when no clean copy could be taken (traycore was writing the whole time).
 inline bool TrayCoreRead(const TrayCoreData* shared, TrayCoreData* copy) {
+    if (!TrayCoreMapped(shared, sizeof(TrayCoreData))) return false;
     if (!shared || shared->magic != TRAYCORE_MAGIC || shared->version != TRAYCORE_VERSION ||
         shared->size != sizeof(TrayCoreData))
         return false;
@@ -219,6 +228,7 @@ inline bool TrayCoreRead(const TrayCoreData* shared, TrayCoreData* copy) {
 
 // The same for the taskbar button extras.
 inline bool TrayCoreReadTasks(const TrayCoreTasks* shared, TrayCoreTasks* copy) {
+    if (!TrayCoreMapped(shared, sizeof(TrayCoreTasks))) return false;
     if (!shared || shared->magic != TRAYCORE_TASKS_MAGIC || shared->version != TRAYCORE_VERSION ||
         shared->size != sizeof(TrayCoreTasks))
         return false;

@@ -187,6 +187,8 @@ static void FreeSlot(int slot) {
     g_display[slot] = {};
 }
 
+static ULONGLONG g_nameTried[TRAYCORE_SLOTS]; // per slot: when its program name was last looked for in vain
+
 // Process id and file name ("ShareX.exe") of the program that owns a window.
 static void OwnerOf(HWND hwnd, TrayCoreIcon* ic) {
     DWORD pid = 0;
@@ -252,7 +254,13 @@ static BOOL OnTrayMessage(DWORD msg, const WireNotifyIconData& nid, bool explore
         } else {
             ic = g_data->icons[slot];
         }
-        if (isNew || ic.hwnd != nid.hWnd || !ic.exe[0]) OwnerOf(hwnd, &ic);
+        // A program name that could not be found is looked for again now and then,
+        // not on every update: a meter icon updates several times a second.
+        const ULONGLONG now = GetTickCount64();
+        if (isNew || ic.hwnd != nid.hWnd || (!ic.exe[0] && now - g_nameTried[slot] > 10000)) {
+            OwnerOf(hwnd, &ic);
+            g_nameTried[slot] = ic.exe[0] ? 0 : now;
+        }
         ic.hwnd = nid.hWnd;
         ic.id = nid.uID;
         if (guid) {

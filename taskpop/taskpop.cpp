@@ -673,8 +673,11 @@ static void GoToWindow(HWND target) {
 // closes, because that question gets the keyboard.
 static void CloseWindowOf(int index) {
     if (index < 0 || index >= (int)g_rows.size()) return;
-    Log(L"close %p \"%s\"", g_rows[index].hwnd, g_rows[index].title.c_str());
-    PostMessageW(g_rows[index].hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+    // A window of a program that runs as administrator does not take messages from us.
+    const BOOL sent = PostMessageW(g_rows[index].hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+    Log(L"close %p \"%s\"%s", g_rows[index].hwnd, g_rows[index].title.c_str(),
+        sent ? L"" : L" - refused (the program probably runs as administrator)");
+    if (!sent) MessageBeep(MB_ICONWARNING);
 }
 
 static void MoveSelection(int delta, bool wrap) {

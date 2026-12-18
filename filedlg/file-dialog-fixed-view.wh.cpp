@@ -2,7 +2,7 @@
 // @id              file-dialog-fixed-view
 // @name            File Dialog Fixed View
 // @description     Opens the Open, Save As and folder dialogs of every program at one size, in Details view, with a fixed set of columns
-// @version         0.1
+// @version         0.2
 // @author          JR
 // @include         *
 // @compilerOptions -lole32 -lshell32 -lpropsys -luuid
@@ -109,7 +109,7 @@ functions are hooked.
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <map>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -195,6 +195,9 @@ static bool HasClass(HWND hwnd, PCWSTR name) {
 // Anything else (File Explorer, the desktop, a program's own browser) is not ours.
 static DialogKind KindOfDialog(HWND dialog, HWND view) {
     if (!dialog || dialog == view || !HasClass(dialog, L"#32770")) return DialogKind::None;
+    // The dialog answers with a pointer (see ApplyToView), which only means something
+    // on its own thread. A file dialog and its list always share one thread.
+    if (GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId()) return DialogKind::None;
     for (HWND h = GetParent(view); h && h != dialog; h = GetParent(h))
         if (HasClass(h, L"DUIViewWndClassName")) return DialogKind::Modern;
     const int fileListId = 0x0461; // "lst2" in the dialog templates of Windows
@@ -340,19 +343,25 @@ struct Pending {
 };
 
 static std::mutex g_pendingMutex;
-static std::unordered_map<UINT_PTR, Pending> g_pending; // by timer id
+static std::map<std::pair<DWORD, UINT_PTR>, Pending> g_pending; // by thread and timer id
 static std::atomic<int> g_pendingCount;                 // timers that have not fired for the last time
 static std::atomic<bool> g_unloading;
 
 static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD);
 
 static void Schedule(HWND view, int tries, UINT delayMs) {
-    if (g_unloading) return;
+    ++g_pendingCount; // first, so that Wh_ModUninit cannot miss a timer about to be made
+    if (g_unloading) {
+        --g_pendingCount;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_pendingMutex); // held until the entry exists: the timer cannot fire before
     const UINT_PTR id = SetTimer(nullptr, 0, delayMs, OnTimer);
-    if (!id) return;
-    ++g_pendingCount;
-    std::lock_guard<std::mutex> lock(g_pendingMutex);
-    g_pending[id] = {view, tries};
+    if (!id) {
+        --g_pendingCount;
+        return;
+    }
+    g_pending[{GetCurrentThreadId(), id}] = {view, tries};
 }
 
 static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD) {
@@ -360,7 +369,7 @@ static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD) {
     Pending pending = {};
     {
         std::lock_guard<std::mutex> lock(g_pendingMutex);
-        const auto found = g_pending.find(id);
+        const auto found = g_pending.find({GetCurrentThreadId(), id});
         if (found == g_pending.end()) return; // a timer of somebody else on this thread
         pending = found->second;
         g_pending.erase(found);
@@ -418,8 +427,15 @@ void Wh_ModSettingsChanged() {
 }
 
 // A timer that fires after the mod's code is gone would crash the program, so
-// wait for the last one. They live for a second or two at most.
+// wait for the last one. They live for a second or two at most, unless their
+// thread is stuck (a dialog waiting for a network folder). Then the mod's code
+// is kept in the program instead: a little memory, and no crash.
 void Wh_ModUninit() {
     g_unloading = true;
     for (int i = 0; i < 100 && g_pendingCount > 0; ++i) Sleep(50);
+    if (g_pendingCount > 0) {
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void*)&OnTimer, &self);
+        Wh_Log(L"%d timers still pending: the mod stays loaded in this program", (int)g_pendingCount);
+    }
 }

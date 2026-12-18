@@ -492,6 +492,10 @@ static void PointBack() {
     SetHover(-1, now); // ends the icon's tooltip or popup
     SetCursorPos(g_pointBack.x, g_pointBack.y);
     GetCursorPos(&g_cursorSet); // read back: a move to here is still the keyboard's, not the user's
+    // Back where it was when the list opened: at rest, as then. The row under it is
+    // not hovered (no tooltip or popup for an icon nobody pointed at), and closing
+    // the list has nothing to put back.
+    if (!g_userMoved && g_cursorSet.x == g_cursorBefore.x && g_cursorSet.y == g_cursorBefore.y) g_cursorMoved = false;
     SetQuickTips(false);
     UpdateKeyTip();
     Log(L"Shift released: pointer back at %ld,%ld", g_cursorSet.x, g_cursorSet.y);
@@ -796,6 +800,7 @@ static bool WantsLive(const TrayIcon& ic, bool differs, ULONGLONG now, int liveC
 // has made one, else one is made here. False: nothing was shown, because
 // traycore's handle is gone already; its next handle is on the way.
 static bool ShowInPop(const TrayIcon& ic, HICON own, UINT32 flags) {
+    if (!FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr)) return false; // nobody to show it
     HICON made = nullptr;
     if (!own && ic.icon) {
         made = CopyIcon(ic.icon);
@@ -1218,6 +1223,10 @@ static void RestoreForeground() {
 
 static void ExitKeyMode(bool restoreForeground) {
     if (!g_keyMode) return;
+    // Closed with Shift still down after Shift+arrow: its release goes elsewhere,
+    // so the pointer goes back now. (Losing the keyboard to the icon's own popup
+    // is not a close: the pointer stays on the icon then.)
+    if (restoreForeground) PointBack();
     g_keyMode = false;
     Log(L"keyboard mode off");
     InvalidateRect(g_bar, nullptr, FALSE);
@@ -1378,7 +1387,7 @@ static void MoveSelection(int dir, bool point) {
     }
     InvalidateRect(g_bar, nullptr, FALSE);
     if (point) PointAtSelection();
-    else g_pointerOnSel = false;
+    else PointBack(); // the pointer was on the icon before: it does not follow the selection now
     UpdateKeyTip();
 }
 
