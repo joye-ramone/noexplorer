@@ -295,7 +295,9 @@ In the list, a row shows the first line of the icon's tooltip.
 Hold Shift with an arrow key (or Home / End) and the mouse pointer goes to the
 icon it selects. That icon then shows what it shows under the mouse: the
 standard tooltip, or the program's own popup for icons that have one. Both
-come up at once, without the wait that follows a real mouse move.
+come up at once, without the wait that follows a real mouse move. When you
+release Shift the pointer goes back to where it was before; Enter still moves
+it onto the icon for the click.
 
 The pointer goes back when the list closes, but only when the keyboard alone
 has moved it. Once you have moved the mouse while the list was open, the

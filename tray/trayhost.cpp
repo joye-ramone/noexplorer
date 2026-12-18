@@ -29,7 +29,8 @@
 //   Shift with an arrow key (or Home / End) also puts the mouse pointer on the
 //   icon it selects, so that icon shows what it shows under the mouse: the
 //   standard tooltip, or the program's own popup. Both come up at once then,
-//   without the wait that follows a real mouse move.
+//   without the wait that follows a real mouse move. Releasing Shift puts the
+//   pointer back where it was before (a click moves it onto the icon again).
 //   Tab closes the list and opens taskpop's list of windows in its place, when
 //   taskpop.exe is running (without it Tab selects the next icon).
 //   Under the list a few lines name these keys; [bar] hints=0 in trayhost.ini
@@ -198,6 +199,7 @@ static bool g_cursorMoved = false; // the keyboard moved the mouse pointer since
 static bool g_userMoved = false;   // the user moved the mouse since the bar opened: closing leaves the pointer alone
 static bool g_pointerOnSel = false; // Shift+arrow put the pointer on the selected icon, and it is still there
 static bool g_quickTips = false;    // tooltips and popups come up without the usual wait (after Shift+arrow)
+static POINT g_pointBack = {};      // where the pointer was before the first Shift+arrow of the current Shift press
 static DWORD g_lastClickPid = 0;   // program whose icon was clicked last
 static bool g_listView = true;  // one row per icon with its title and program; false: a single row of icons
 static HFONT g_font;            // text font of the list view, made for g_dpi
@@ -430,6 +432,9 @@ static bool SelectionValid() {
     return g_sel >= 0 && g_sel < (int)g_icons.size() && g_icons[g_sel].shown();
 }
 
+static void SetHover(int index, POINT screenPt);
+static void UpdateKeyTip();
+
 // Before the keyboard moves the pointer: is the pointer still where it was left
 // (where it was when the bar opened, or where the keyboard last put it)? If
 // not, the user has moved the mouse, and the pointer will not be put back.
@@ -462,6 +467,7 @@ static void SetQuickTips(bool quick) {
 static void PointAtSelection() {
     if (!g_keyMode || !SelectionValid() || !IsWindowVisible(g_bar)) return;
     NoteUserMouse();
+    if (!g_pointerOnSel) GetCursorPos(&g_pointBack); // the first of a run: Shift's release goes back here
     SetQuickTips(true);
     const RECT rc = g_icons[g_sel].iconRc;
     POINT pt = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2}, now;
@@ -473,6 +479,22 @@ static void PointAtSelection() {
         g_cursorMoved = true;
     }
     g_pointerOnSel = true;
+}
+
+// Shift was released after Shift+arrow: the pointer goes back to where it was
+// before, unless the user has taken the mouse since.
+static void PointBack() {
+    if (!g_pointerOnSel) return;
+    g_pointerOnSel = false;
+    POINT now;
+    GetCursorPos(&now);
+    if (!g_cursorMoved || now.x != g_cursorSet.x || now.y != g_cursorSet.y) return; // the user has the mouse
+    SetHover(-1, now); // ends the icon's tooltip or popup
+    SetCursorPos(g_pointBack.x, g_pointBack.y);
+    GetCursorPos(&g_cursorSet); // read back: a move to here is still the keyboard's, not the user's
+    SetQuickTips(false);
+    UpdateKeyTip();
+    Log(L"Shift released: pointer back at %ld,%ld", g_cursorSet.x, g_cursorSet.y);
 }
 
 // The rows moved under the pointer (icons came or went). The pointer goes along
@@ -1372,6 +1394,7 @@ static void ClickSelection(ClickKind kind) {
     SetCursorPos(screen.x, screen.y);
     GetCursorPos(&g_cursorSet); // read back: the system may adjust the position
     g_cursorMoved = true;
+    g_pointerOnSel = false; // the click put it here: releasing Shift (Shift+Enter) leaves it
     switch (kind) {
     case kClickLeft:
         ForwardButton(WM_LBUTTONDOWN, client);
@@ -1754,6 +1777,10 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
         OnKeyDown(wp, lp);
+        return 0;
+
+    case WM_KEYUP:
+        if (wp == VK_SHIFT && g_keyMode) PointBack();
         return 0;
 
     case WM_CONTEXTMENU:
