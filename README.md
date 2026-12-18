@@ -172,9 +172,12 @@ named in the "Not usable" entry of the list's menu, for diagnosis.
 
 **The list opens in the middle and closes by itself.** The workflow is: hotkey,
 arrows, Enter, done. So the list appears centred on the monitor of the active
-window, takes the keyboard, and puts the mouse pointer back where it was when
-it closes. If a click opens a menu, the list waits and takes the keyboard back
-after the menu. If a click opens a real window, the list closes.
+window and takes the keyboard. A keyboard click closes the list a moment
+later, once the clicked program has the keyboard. The pointer stays where the
+click put it, next to the menu. If the click opened a menu, the keyboard goes
+back to the window you were in when that menu closes; a window the click
+opened keeps the keyboard. (After a mouse click the list stays open over the
+menu and takes the keyboard back afterwards.)
 
 ## Build
 
@@ -307,31 +310,30 @@ a setting).
 |---|---|
 | Win+Shift+B | Open the list on the active monitor; press again to close |
 | Up / Down, Left / Right, Home / End | Select an icon |
-| Shift + the same keys | Select an icon and put the mouse pointer on it, which shows its tooltip |
 | Enter or Space | Left click |
 | Shift+Enter or the Menu key | Right click (the icon's menu) |
 | Ctrl+Enter | Double click |
 | Tab | Close the list and open the window list (`taskpop`) in its place; without `taskpop` running, select the next icon |
-| Esc | Close the list, give the keyboard back, put the mouse pointer back |
+| Esc | Close the list, give the keyboard back |
 
 A few lines under the list name these keys. `hints=0` under `[bar]` in the ini
 hides them.
 
 A keyboard click moves the mouse pointer onto the icon, because many programs
-open their menu at the pointer. The pointer goes back when the list closes.
+open their menu at the pointer. The list then closes by itself, about 0.2 s
+after the click (at most 0.6 s when the program does not take the keyboard).
+The icon's menu stays open and keeps the keyboard; when it closes, the
+keyboard goes back to the window you were in. The pointer is not put back
+after a click: it stays where the click put it, next to the menu. A window the
+click (or a menu item) opened keeps the keyboard.
 
-In the list, a row shows the first line of the icon's tooltip.
+In the list, a row's title is the icon's tooltip, its lines joined with
+" | " ("OneDrive - Personal | Backed up and synced"). An icon without a
+tooltip is named by its program. So the list shows no tooltips, neither for
+the selected row nor under the mouse (the single row of icons still does).
+Selecting a row does not move the mouse pointer; only a click does.
 
-Hold Shift with an arrow key (or Home / End) and the mouse pointer goes to the
-icon it selects. That icon then shows what it shows under the mouse: the
-standard tooltip, or the program's own popup for icons that have one. Both
-come up at once, without the wait that follows a real mouse move. When you
-release Shift the pointer goes back to where it was before; Enter still moves
-it onto the icon for the click.
-
-The pointer goes back when the list closes, but only when the keyboard alone
-has moved it. Once you have moved the mouse while the list was open, the
-pointer stays where it is.
+Esc and the hotkey do not move the pointer.
 
 The mouse works too. Right-click the grip (the dotted strip above the list)
 for the list's own menu: keyboard mode, the view, "Show only on the hotkey",
@@ -522,10 +524,8 @@ default picture, a blue "i". Now `trayhost` hands over a copy of its own, and
 new picture twice lost 6 of 60 before and none of 180 after.
 
 The keyboard additions were checked with short scripts that post key presses
-to the list (Shift as key state, not a real key): Shift+arrow moves the
-pointer one row at a time and the tooltip is on screen within about 0.1 s,
-releasing Shift puts the pointer back, Esc puts it back only when the mouse
-was not moved meanwhile, Tab goes over to `taskpop` and back with the keyboard
+to the list: Esc puts the pointer back only when the mouse was not moved
+meanwhile, Tab goes over to `taskpop` and back with the keyboard
 following, and the key hints are drawn under both lists. The real keyboard,
 a held-down Tab and `hints=0` were not tried by a script.
 

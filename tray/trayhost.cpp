@@ -11,8 +11,9 @@
 //   While traycore.exe is not running the list is empty and says so.
 //
 // Views
-//   list (default)  one row per icon: the icon, its title (the first line of
-//                   the icon's tooltip) and, in grey, the program's file name
+//   list (default)  one row per icon: the icon, its title (the icon's
+//                   tooltip, its lines joined with " | ") and, in grey, the
+//                   program's file name
 //   bar             a single row of icons
 //   Switch with "Vertical list with titles" in the bar's own menu; the choice
 //   is kept in trayhost.ini. --view picks one for a single run.
@@ -23,14 +24,14 @@
 //   gives the keyboard back, and puts the mouse pointer back where it was
 //   before the bar opened (a keyboard click moves the pointer onto the icon),
 //   unless the user has moved the mouse meanwhile: then the pointer is theirs.
-//   After a click that opens the icon's menu the bar stays open, and takes the
-//   keyboard back when that menu closes. A click that opens a window (or any
-//   other window getting the keyboard) closes the bar by itself.
-//   Shift with an arrow key (or Home / End) also puts the mouse pointer on the
-//   icon it selects, so that icon shows what it shows under the mouse: the
-//   standard tooltip, or the program's own popup. Both come up at once then,
-//   without the wait that follows a real mouse move. Releasing Shift puts the
-//   pointer back where it was before (a click moves it onto the icon again).
+//   A keyboard click (Enter, Shift+Enter, Ctrl+Enter, the Menu key) closes the
+//   bar a moment later, once the clicked program has taken the keyboard. The
+//   mouse pointer stays where the click put it, next to the menu. If that
+//   program shows a menu, the keyboard goes back to the window from before the
+//   bar when the menu closes; a window the click opened keeps the keyboard.
+//   After a mouse click that opens the icon's menu the bar stays open, and
+//   takes the keyboard back when that menu closes. A click that opens a window
+//   (or any other window getting the keyboard) closes the bar by itself.
 //   Tab closes the list and opens taskpop's list of windows in its place, when
 //   taskpop.exe is running (without it Tab selects the next icon).
 //   Under the list a few lines name these keys; [bar] hints=0 in trayhost.ini
@@ -117,7 +118,7 @@
 
 static const wchar_t kBarClass[] = L"TrayHostBar";
 
-enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4 };
+enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4, kTimerClickClose = 8, kTimerAfterClick = 16 };
 enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104 };
 enum { kHotkeyId = 1 };
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+B";
@@ -194,13 +195,12 @@ static RECT g_popupArea = {};   // popup mode: work area of the monitor the bar 
 static int g_popupTop = 0;      // popup mode: top edge, kept while the bar is open so rows do not jump
 static bool g_popupTopSet = false;
 static POINT g_cursorBefore = {}; // where the mouse pointer was when the bar opened
-static POINT g_cursorSet = {};    // where the keyboard (a click, or Shift+arrow) last put the mouse pointer
+static POINT g_cursorSet = {};    // where a keyboard click last put the mouse pointer
 static bool g_cursorMoved = false; // the keyboard moved the mouse pointer since the bar opened
 static bool g_userMoved = false;   // the user moved the mouse since the bar opened: closing leaves the pointer alone
-static bool g_pointerOnSel = false; // Shift+arrow put the pointer on the selected icon, and it is still there
-static bool g_quickTips = false;    // tooltips and popups come up without the usual wait (after Shift+arrow)
-static POINT g_pointBack = {};      // where the pointer was before the first Shift+arrow of the current Shift press
 static DWORD g_lastClickPid = 0;   // program whose icon was clicked last
+static HWND g_keyClickHwnd = nullptr; // icon window of the last keyboard click: its menu is watched
+static ULONGLONG g_keyClickAt = 0;    // when that click was sent
 static bool g_listView = true;  // one row per icon with its title and program; false: a single row of icons
 static HFONT g_font;            // text font of the list view, made for g_dpi
 static int g_titleWidth, g_exeWidth; // column widths of the list view
@@ -257,26 +257,35 @@ static bool BarVisible() { return !PopupMode() || g_shown; }
 // The grip is the left edge of the icon row, or the strip above the list.
 static bool InGrip(POINT clientPt) { return (g_listView ? clientPt.y : clientPt.x) < GripWidth(); }
 
-// First non-empty line of a tooltip, without surrounding blanks.
-static std::wstring FirstLine(const std::wstring& tip) {
+// A tooltip on one line: its non-empty lines, without surrounding blanks, joined
+// with " | ". "OneDrive - Personal" over "Backed up and synced" becomes
+// "OneDrive - Personal | Backed up and synced".
+static std::wstring TipOneLine(const std::wstring& tip) {
     const wchar_t* blanks = L" \t\r\n";
-    const size_t start = tip.find_first_not_of(blanks);
-    if (start == std::wstring::npos) return L"";
-    size_t end = tip.find_first_of(L"\r\n", start);
-    if (end == std::wstring::npos) end = tip.size();
-    const size_t last = tip.find_last_not_of(blanks, end - 1);
-    return tip.substr(start, last - start + 1);
+    std::wstring out;
+    size_t pos = 0;
+    while (pos < tip.size()) {
+        size_t end = tip.find_first_of(L"\r\n", pos);
+        if (end == std::wstring::npos) end = tip.size();
+        const size_t first = tip.find_first_not_of(L" \t", pos);
+        if (first != std::wstring::npos && first < end) {
+            const size_t last = tip.find_last_not_of(blanks, end - 1);
+            if (!out.empty()) out += L" | ";
+            out += tip.substr(first, last - first + 1);
+        }
+        pos = end + 1;
+    }
+    return out;
 }
 
-// What a list row shows: the program's own title for the icon (the first line of
-// its tooltip) and, in grey, the program. An icon without a tooltip is named by
-// its program alone.
+// What a list row shows: the program's own title for the icon (its tooltip) and,
+// in grey, the program. An icon without a tooltip is named by its program alone.
 static std::wstring RowTitle(const TrayIcon& ic) {
-    const std::wstring title = FirstLine(ic.tip);
+    const std::wstring title = TipOneLine(ic.tip);
     if (!title.empty()) return title;
     return ic.exe.empty() ? L"(no title)" : ic.exe;
 }
-static std::wstring RowExe(const TrayIcon& ic) { return FirstLine(ic.tip).empty() ? L"" : ic.exe; }
+static std::wstring RowExe(const TrayIcon& ic) { return TipOneLine(ic.tip).empty() ? L"" : ic.exe; }
 
 static void EnsureFont() {
     static UINT fontDpi = 0;
@@ -345,7 +354,7 @@ struct HintPlace { // where Layout() put a hint, in client coordinates
     int x, y, keysWidth;
 };
 static const Hint kHints[] = {
-    {L"\u2191\u2193", L"select"}, {L"Shift+\u2191\u2193", L"tooltip"}, {L"Enter", L"click"},  {L"Shift+Enter", L"menu"},
+    {L"\u2191\u2193", L"select"}, {L"Enter", L"click"},  {L"Shift+Enter", L"menu"},
     {L"Ctrl+Enter", L"double click"}, {L"Tab", L"windows"},              {L"Esc", L"close"},
 };
 static std::vector<HintPlace> g_hintPlaces;
@@ -432,9 +441,6 @@ static bool SelectionValid() {
     return g_sel >= 0 && g_sel < (int)g_icons.size() && g_icons[g_sel].shown();
 }
 
-static void SetHover(int index, POINT screenPt);
-static void UpdateKeyTip();
-
 // Before the keyboard moves the pointer: is the pointer still where it was left
 // (where it was when the bar opened, or where the keyboard last put it)? If
 // not, the user has moved the mouse, and the pointer will not be put back.
@@ -444,74 +450,10 @@ static void NoteUserMouse() {
     const POINT left = g_cursorMoved ? g_cursorSet : g_cursorBefore;
     if (now.x == left.x && now.y == left.y) return;
     g_userMoved = true;
-    g_pointerOnSel = false;
-}
-
-// The tooltip, and the notice that makes a version-4 icon open its own popup,
-// wait until the mouse has rested on the icon. After the keyboard put the
-// pointer there, there is nothing to wait for. A real mouse move ends this.
-static void SetQuickTips(bool quick) {
-    if (quick == g_quickTips) return;
-    g_quickTips = quick;
-    if (quick) {
-        SendMessageW(g_tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, MAKELPARAM(30, 0));
-        SendMessageW(g_tooltip, TTM_SETDELAYTIME, TTDT_RESHOW, MAKELPARAM(30, 0));
-    } else {
-        SendMessageW(g_tooltip, TTM_SETDELAYTIME, TTDT_AUTOMATIC, (LPARAM)-1); // back to the system's times
-    }
-}
-
-// Shift+arrow: puts the mouse pointer on the selected icon. The bar then sees
-// the mouse there and does what it does for the mouse: the tooltip, and for a
-// version-4 icon the notice that opens the program's own popup.
-static void PointAtSelection() {
-    if (!g_keyMode || !SelectionValid() || !IsWindowVisible(g_bar)) return;
-    NoteUserMouse();
-    if (!g_pointerOnSel) GetCursorPos(&g_pointBack); // the first of a run: Shift's release goes back here
-    SetQuickTips(true);
-    const RECT rc = g_icons[g_sel].iconRc;
-    POINT pt = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2}, now;
-    ClientToScreen(g_bar, &pt);
-    GetCursorPos(&now);
-    if (now.x != pt.x || now.y != pt.y) {
-        SetCursorPos(pt.x, pt.y);
-        GetCursorPos(&g_cursorSet); // read back: the system may adjust the position
-        g_cursorMoved = true;
-    }
-    g_pointerOnSel = true;
-}
-
-// Shift was released after Shift+arrow: the pointer goes back to where it was
-// before, unless the user has taken the mouse since.
-static void PointBack() {
-    if (!g_pointerOnSel) return;
-    g_pointerOnSel = false;
-    POINT now;
-    GetCursorPos(&now);
-    if (!g_cursorMoved || now.x != g_cursorSet.x || now.y != g_cursorSet.y) return; // the user has the mouse
-    SetHover(-1, now); // ends the icon's tooltip or popup
-    SetCursorPos(g_pointBack.x, g_pointBack.y);
-    GetCursorPos(&g_cursorSet); // read back: a move to here is still the keyboard's, not the user's
-    // Back where it was when the list opened: at rest, as then. The row under it is
-    // not hovered (no tooltip or popup for an icon nobody pointed at), and closing
-    // the list has nothing to put back.
-    if (!g_userMoved && g_cursorSet.x == g_cursorBefore.x && g_cursorSet.y == g_cursorBefore.y) g_cursorMoved = false;
-    SetQuickTips(false);
-    UpdateKeyTip();
-    Log(L"Shift released: pointer back at %ld,%ld", g_cursorSet.x, g_cursorSet.y);
-}
-
-// The rows moved under the pointer (icons came or went). The pointer goes along
-// with the selection, unless the user has taken the mouse since.
-static void KeepPointerOnSelection() {
-    POINT now;
-    GetCursorPos(&now);
-    if (g_pointerOnSel && g_cursorMoved && now.x == g_cursorSet.x && now.y == g_cursorSet.y) PointAtSelection();
 }
 
 // Icon row only: shows the selected icon's tooltip while in keyboard mode, above
-// (or below) the row. The list names its icons itself; for the whole tooltip
-// there is Shift+arrow, which puts the mouse pointer on the icon.
+// (or below) the row. The list names its icons itself.
 static void UpdateKeyTip() {
     if (!g_keyTip) return;
     static std::wstring shownText;
@@ -521,10 +463,7 @@ static void UpdateKeyTip() {
     ti.cbSize = TTTOOLINFOW_V1_SIZE;
     ti.hwnd = g_bar;
     ti.uId = 1;
-    // With the pointer on the selected icon the standard tooltip shows the same text.
-    const bool pointerShowsIt = g_pointerOnSel && g_keyMode && SelectionValid() && !g_icons[g_sel].tip.empty() &&
-                                (g_icons[g_sel].version < NOTIFYICON_VERSION_4 || g_icons[g_sel].showTip);
-    if (!g_keyMode || !SelectionValid() || pointerShowsIt || g_listView) {
+    if (!g_keyMode || !SelectionValid() || g_listView) {
         if (active) SendMessageW(g_keyTip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
         active = false;
         return;
@@ -657,7 +596,6 @@ static void Layout() {
         g_sel = std::min(g_sel, (int)g_icons.size() - 1);
         if (!SelectionValid()) g_sel = FirstVisible();
     }
-    KeepPointerOnSelection();
     UpdateKeyTip();
     RebuildTooltips();
     InvalidateRect(g_bar, nullptr, FALSE);
@@ -1061,7 +999,6 @@ static void SetHover(int index, POINT screenPt) {
     if (g_hover >= 0 && g_icons[g_hover].version >= NOTIFYICON_VERSION_4) {
         UINT delay = 400;
         SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &delay, 0);
-        if (g_quickTips) delay = 150; // the keyboard put the pointer here: no need to see it rest
         SetTimer(g_bar, kTimerHover, delay, nullptr);
     }
     InvalidateRect(g_bar, nullptr, FALSE);
@@ -1126,10 +1063,10 @@ static bool ActivateBar() {
 // Popup mode: opens the bar in the middle of the monitor the user is working on,
 // and remembers where the mouse pointer is so that closing can put it back.
 static void ShowPopup() {
+    KillTimer(g_bar, kTimerAfterClick); // a watch from the last keyboard click: the list is back now
     GetCursorPos(&g_cursorBefore);
     g_cursorMoved = false;
     g_userMoved = false;
-    g_pointerOnSel = false;
     // "Working on" is the monitor of the active window. The desktop and the taskbar
     // are active when nothing else is; they say nothing, so then go by the pointer.
     HMONITOR mon = nullptr;
@@ -1211,7 +1148,17 @@ static void RestoreForeground() {
     wchar_t cls[64] = L"";
     if (g_prevForeground) GetClassNameW(g_prevForeground, cls, ARRAYSIZE(cls));
     const BOOL valid = IsWindow(g_prevForeground) && IsWindowVisible(g_prevForeground);
-    const BOOL ok = valid ? SetForegroundWindow(g_prevForeground) : FALSE;
+    BOOL ok = valid ? SetForegroundWindow(g_prevForeground) : FALSE;
+    // After a keyboard click another program has the foreground, and only it may hand
+    // the foreground on. Borrow its right for a moment, as ActivateBar does.
+    const HWND fg = GetForegroundWindow();
+    if (valid && fg != g_prevForeground && fg != g_bar && fg) {
+        const DWORD fgThread = GetWindowThreadProcessId(fg, nullptr), me = GetCurrentThreadId();
+        if (fgThread != me && AttachThreadInput(me, fgThread, TRUE)) {
+            ok = SetForegroundWindow(g_prevForeground);
+            AttachThreadInput(me, fgThread, FALSE);
+        }
+    }
     Log(L"restore foreground: prev=%p class=\"%s\" valid=%d result=%d now=%p", g_prevForeground, cls, valid, ok,
         GetForegroundWindow());
     if (GetForegroundWindow() == g_bar) {
@@ -1223,10 +1170,6 @@ static void RestoreForeground() {
 
 static void ExitKeyMode(bool restoreForeground) {
     if (!g_keyMode) return;
-    // Closed with Shift still down after Shift+arrow: its release goes elsewhere,
-    // so the pointer goes back now. (Losing the keyboard to the icon's own popup
-    // is not a close: the pointer stays on the icon then.)
-    if (restoreForeground) PointBack();
     g_keyMode = false;
     Log(L"keyboard mode off");
     InvalidateRect(g_bar, nullptr, FALSE);
@@ -1245,13 +1188,34 @@ static bool IsRealWindow(HWND h) {
     return true;
 }
 
+// The mouse pointer goes back to where it was before the bar opened, when only
+// the keyboard has moved it. Once the user has moved the mouse, the pointer is
+// theirs and stays where it is.
+static void PutPointerBack(const wchar_t* what) {
+    POINT now;
+    GetCursorPos(&now);
+    const bool restore = g_cursorMoved && !g_userMoved && now.x == g_cursorSet.x && now.y == g_cursorSet.y;
+    if (restore) SetCursorPos(g_cursorBefore.x, g_cursorBefore.y);
+    Log(L"%s, pointer %s (at %ld,%ld, keyboard left it at %ld,%ld)", what,
+        restore ? L"put back" : !g_cursorMoved ? L"was not moved" : L"left alone, the user moved the mouse", now.x, now.y,
+        g_cursorSet.x, g_cursorSet.y);
+    g_cursorMoved = false;
+    g_userMoved = false;
+}
+
 // Popup mode: closes the bar. The keyboard goes back to the window that had it (when
-// the bar still has it), and the mouse pointer goes back to where it was before the
-// bar opened, when only the keyboard has moved it. Once the user has moved the
-// mouse while the bar was open, the pointer is theirs and stays where it is.
-static void HidePopup() {
+// the bar still has it), and the mouse pointer goes back (PutPointerBack).
+// "afterClick": closed because of a keyboard click. The clicked program has the
+// keyboard now, for its menu or a window, and keeps it. The pointer stays where
+// the click put it, next to the menu. A watch (OnAfterClickTimer) gives the
+// keyboard back when the menu is gone.
+static void HidePopup(bool afterClick = false) {
     KillTimer(g_bar, kTimerRegain);
-    if (g_keyMode) {
+    KillTimer(g_bar, kTimerClickClose);
+    KillTimer(g_bar, kTimerAfterClick);
+    if (afterClick) {
+        ExitKeyMode(false);
+    } else if (g_keyMode) {
         ExitKeyMode(true);
     } else {
         // A program whose icon menu was just used keeps the keyboard on a window of
@@ -1267,13 +1231,14 @@ static void HidePopup() {
     GetCursorPos(&now);
     SetHover(-1, now);
     ShowWindow(g_bar, SW_HIDE);
-    const bool restore = g_cursorMoved && !g_userMoved && now.x == g_cursorSet.x && now.y == g_cursorSet.y;
-    if (restore) SetCursorPos(g_cursorBefore.x, g_cursorBefore.y);
-    Log(L"popup: closed, pointer %s", restore ? L"put back" : !g_cursorMoved ? L"was not moved" : L"left alone, the user moved the mouse");
-    g_cursorMoved = false;
-    g_userMoved = false;
-    g_pointerOnSel = false;
-    SetQuickTips(false);
+    if (afterClick) {
+        Log(L"popup: closed after a keyboard click, foreground=%p, pointer stays at the icon", GetForegroundWindow());
+        g_cursorMoved = false;
+        g_userMoved = false;
+        SetTimer(g_bar, kTimerAfterClick, 200, nullptr);
+        return;
+    }
+    PutPointerBack(L"popup: closed");
 }
 
 // True while the thread that owns a window is showing a standard menu.
@@ -1359,6 +1324,42 @@ static void OnRegainTimer() {
     if (g_lastClickPid) AllowSetForegroundWindow(g_lastClickPid);
 }
 
+// A moment after a keyboard click: closes the list once the clicked program has
+// taken the keyboard (for its menu or a window), or after 0.6 s when it did not.
+static void OnClickCloseTimer() {
+    const ULONGLONG waited = GetTickCount64() - g_keyClickAt;
+    const bool taken = GetForegroundWindow() != g_bar;
+    if (waited < 150 || (!taken && waited < 600)) return;
+    KillTimer(g_bar, kTimerClickClose);
+    if (PopupMode() && g_shown) HidePopup(true);
+}
+
+// After the list closed on a keyboard click: waits while the clicked program shows
+// a menu. When no menu is left (two ticks in a row), the keyboard goes back to the
+// window from before the list, unless a real window has it (a window the click or
+// a menu item opened, or one the user went to).
+static void OnAfterClickTimer() {
+    static int quietTicks = 0;
+    if (g_shown) { // the list was opened again
+        KillTimer(g_bar, kTimerAfterClick);
+        quietTicks = 0;
+        return;
+    }
+    const HWND fg = GetForegroundWindow();
+    const bool real = fg && fg != g_bar && IsRealWindow(fg);
+    const bool menu = (fg && fg != g_bar && (real ? InMenuMode(fg) : ForegroundShowsMenu(fg))) ||
+                      (g_keyClickHwnd && IsWindow(g_keyClickHwnd) && InMenuMode(g_keyClickHwnd));
+    if (menu) {
+        quietTicks = 0;
+        return;
+    }
+    if (++quietTicks < 2) return;
+    quietTicks = 0;
+    KillTimer(g_bar, kTimerAfterClick);
+    if (!real) RestoreForeground(); // the menu is gone and left the keyboard with a hidden window
+    Log(L"after the click: %s", real ? L"a window has the keyboard" : L"no menu left, keyboard given back");
+}
+
 // Tab: closes this list and opens taskpop's list of windows in its place.
 static void SwitchToWindowList() {
     const HWND windows = WindowList();
@@ -1372,9 +1373,8 @@ static void SwitchToWindowList() {
     PostMessageW(windows, g_msgOpenWindows, 0, 0);
 }
 
-// dir is +1 or -1; wraps around and skips hidden icons. "point": the mouse
-// pointer goes to the selected icon as well (Shift+arrow).
-static void MoveSelection(int dir, bool point) {
+// dir is +1 or -1; wraps around and skips hidden icons.
+static void MoveSelection(int dir) {
     const int n = (int)g_icons.size();
     if (n == 0) return;
     int i = SelectionValid() ? g_sel : (dir > 0 ? -1 : 0);
@@ -1386,8 +1386,6 @@ static void MoveSelection(int dir, bool point) {
         }
     }
     InvalidateRect(g_bar, nullptr, FALSE);
-    if (point) PointAtSelection();
-    else PointBack(); // the pointer was on the icon before: it does not follow the selection now
     UpdateKeyTip();
 }
 
@@ -1403,7 +1401,7 @@ static void ClickSelection(ClickKind kind) {
     SetCursorPos(screen.x, screen.y);
     GetCursorPos(&g_cursorSet); // read back: the system may adjust the position
     g_cursorMoved = true;
-    g_pointerOnSel = false; // the click put it here: releasing Shift (Shift+Enter) leaves it
+    g_keyClickHwnd = g_icons[g_sel].hwnd;
     switch (kind) {
     case kClickLeft:
         ForwardButton(WM_LBUTTONDOWN, client);
@@ -1420,6 +1418,11 @@ static void ClickSelection(ClickKind kind) {
         ForwardButton(WM_LBUTTONUP, client);
         break;
     }
+    // The list closes a moment later: the icon's menu or window takes over.
+    if (PopupMode() && g_shown) {
+        g_keyClickAt = GetTickCount64();
+        SetTimer(g_bar, kTimerClickClose, 50, nullptr);
+    }
 }
 
 static void OnKeyDown(WPARAM vk, LPARAM lp) {
@@ -1429,25 +1432,25 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
     switch (vk) {
     case VK_LEFT:
     case VK_UP:
-        MoveSelection(-1, shift);
+        MoveSelection(-1);
         break;
     case VK_RIGHT:
     case VK_DOWN:
-        MoveSelection(1, shift);
+        MoveSelection(1);
         break;
     case VK_TAB:
         // With taskpop running Tab goes to its list. A Tab that is still held down
         // from there does nothing, or the two lists would take turns.
-        if (!WindowList()) MoveSelection(shift ? -1 : 1, false);
+        if (!WindowList()) MoveSelection(shift ? -1 : 1);
         else if (!repeat) SwitchToWindowList();
         break;
     case VK_HOME:
         g_sel = -1;
-        MoveSelection(1, shift);
+        MoveSelection(1);
         break;
     case VK_END:
         g_sel = -1;
-        MoveSelection(-1, shift);
+        MoveSelection(-1);
         break;
     case VK_RETURN:
     case VK_SPACE:
@@ -1788,10 +1791,6 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         OnKeyDown(wp, lp);
         return 0;
 
-    case WM_KEYUP:
-        if (wp == VK_SHIFT && g_keyMode) PointBack();
-        return 0;
-
     case WM_CONTEXTMENU:
         // Menu key or Shift+F10 (the mouse path never gets here).
         if (g_keyMode && lp == -1) ClickSelection(kClickRight);
@@ -1833,14 +1832,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (PopupMode() && g_shown && !g_cursorMoved && screenPt.x == g_cursorBefore.x && screenPt.y == g_cursorBefore.y)
             return 0;
         // A move to anywhere but the place the keyboard put the pointer is the user's.
-        if (!g_cursorMoved || screenPt.x != g_cursorSet.x || screenPt.y != g_cursorSet.y) {
-            g_userMoved = true;
-            SetQuickTips(false);
-            if (g_pointerOnSel) {
-                g_pointerOnSel = false;
-                UpdateKeyTip();
-            }
-        }
+        if (!g_cursorMoved || screenPt.x != g_cursorSet.x || screenPt.y != g_cursorSet.y) g_userMoved = true;
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         const int index = HitTest(pt);
@@ -1910,8 +1902,10 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const size_t index = (size_t)hdr->idFrom;
             static std::wstring text;
             // Explorer shows the standard tooltip for a version-4 icon only when it asked for it.
+            // The list shows the tooltip as the row's title already: no tooltip there (no
+            // text, no tooltip).
             text.clear();
-            if (index < g_icons.size()) {
+            if (!g_listView && index < g_icons.size()) {
                 const TrayIcon& ic = g_icons[index];
                 if (ic.version < NOTIFYICON_VERSION_4 || ic.showTip) text = ic.tip;
             }
@@ -1929,6 +1923,10 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnHoverTimer();
         } else if (wp == kTimerRegain) {
             OnRegainTimer();
+        } else if (wp == kTimerClickClose) {
+            OnClickCloseTimer();
+        } else if (wp == kTimerAfterClick) {
+            OnAfterClickTimer();
         }
         return 0;
 
