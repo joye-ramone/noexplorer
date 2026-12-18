@@ -1,13 +1,13 @@
-// traytest.cpp - end-to-end check for traycore.exe and trayhost.exe (both must
+// traytest.cpp - end-to-end check for traycore.exe and traypop.exe (both must
 // already be running).
 //
 // Registers two tray icons the normal way (one NOTIFYICON_VERSION_4, one legacy),
-// asks the shell where they are, posts mouse messages to the trayhost bar at those
+// asks the shell where they are, posts mouse messages to the traypop bar at those
 // positions and verifies that the expected tray callbacks arrive. Also uses
 // traycore directly, the way any other tool would (traycore.h).
 //
 //   traytest.exe                 automated check, prints PASS/FAIL, exit code 0 on pass
-//   traytest.exe --ui "ARGS"     also closes trayhost.exe and starts it again with ARGS
+//   traytest.exe --ui "ARGS"     also closes traypop.exe and starts it again with ARGS
 //                                (the arguments it is running with), to check that
 //                                the icons survive that
 //   traytest.exe --manual        keeps the icons for 60 s; right-click shows a real menu
@@ -168,14 +168,14 @@ static void PressWinShiftB() {
     SendInput(6, in, sizeof(INPUT));
 }
 
-// Starts trayhost.exe (next to this program) with the given arguments. With none,
+// Starts traypop.exe (next to this program) with the given arguments. With none,
 // while it is already running, that is how the user gives the bar the keyboard.
-static bool RunTrayHost(const std::wstring& args) {
+static bool RunTrayPop(const std::wstring& args) {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     wchar_t* slash = wcsrchr(path, L'\\');
     if (!slash) return false;
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"trayhost.exe");
+    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"traypop.exe");
     std::wstring cmd = L"\"" + std::wstring(path) + L"\" " + args;
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
@@ -184,7 +184,7 @@ static bool RunTrayHost(const std::wstring& args) {
     CloseHandle(pi.hProcess);
     return true;
 }
-static bool LaunchTrayHostAgain() { return RunTrayHost(L""); }
+static bool LaunchTrayPopAgain() { return RunTrayPop(L""); }
 
 // traycore's record of one of this program's icons, by window and id. Fills *slot.
 static bool FindRecord(const TrayCoreData& data, HWND hwnd, UINT id, UINT* slot) {
@@ -216,9 +216,9 @@ int main(int argc, char** argv) {
         printf("FAIL  traycore.exe is not running\n");
         return 2;
     }
-    HWND bar = FindWindowW(L"TrayHostBar", nullptr);
+    HWND bar = FindWindowW(L"TrayPopWindow", nullptr);
     if (!bar) {
-        printf("FAIL  trayhost.exe is not running\n");
+        printf("FAIL  traypop.exe is not running\n");
         return 2;
     }
 
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
         printf("v4 %ld %ld %ld %ld\n", r.left, r.top, r.right, r.bottom);
         GetIconRect(hwnd, kIdLegacy, &r);
         printf("legacy %ld %ld %ld %ld\n", r.left, r.top, r.right, r.bottom);
-        printf("icons registered; click them in the trayhost bar (60 s)\n");
+        printf("icons registered; click them in the traypop bar (60 s)\n");
         fflush(stdout);
         Pump(60000);
         Shell_NotifyIconW(NIM_DELETE, &a);
@@ -316,7 +316,7 @@ int main(int argc, char** argv) {
     Check(Saw(false, WM_LBUTTONUP, kIdLegacy), "legacy: WM_LBUTTONUP");
     Check(!Saw(false, WM_CONTEXTMENU, kIdLegacy), "legacy: no WM_CONTEXTMENU");
 
-    // traycore used directly, without trayhost: read the records, click, be told of changes.
+    // traycore used directly, without traypop: read the records, click, be told of changes.
     static TrayCoreData records;
     const TrayCoreData* shared = nullptr;
     if (HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, TRAYCORE_MAPPING_NAME))
@@ -396,14 +396,14 @@ int main(int argc, char** argv) {
     Pump(300);
     Check(Saw(true, NIN_POPUPCLOSE, kIdV4), "v4: NIN_POPUPCLOSE when the cursor leaves");
 
-    // Keyboard: open trayhost a second time, then drive the bar with real key presses.
+    // Keyboard: open traypop a second time, then drive the bar with real key presses.
     // The two test icons are the last two in the bar: v4, then legacy.
     const HWND prevFg = GetForegroundWindow();
     GetCursorPos(&oldCursor);
-    Check(LaunchTrayHostAgain(), "start trayhost.exe a second time");
+    Check(LaunchTrayPopAgain(), "start traypop.exe a second time");
     Pump(700);
     const bool barHasKeys = GetForegroundWindow() == bar;
-    Check(barHasKeys, "opening trayhost again gives the bar the keyboard");
+    Check(barHasKeys, "opening traypop again gives the bar the keyboard");
     if (!barHasKeys) {
         wchar_t cls[64] = L"", was[64] = L"";
         GetClassNameW(GetForegroundWindow(), cls, 64);
@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
     {
         wchar_t ini[MAX_PATH], hot[64];
         GetModuleFileNameW(nullptr, ini, MAX_PATH);
-        if (wchar_t* slash = wcsrchr(ini, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - ini), L"trayhost.ini");
+        if (wchar_t* slash = wcsrchr(ini, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - ini), L"traypop.ini");
         GetPrivateProfileStringW(L"keys", L"hotkey", L"Win+Shift+B", hot, 64, ini);
         if (_wcsicmp(hot, L"Win+Shift+B") != 0) {
             printf("skip  hotkey test: a custom hotkey is configured\n");
@@ -515,7 +515,7 @@ int main(int argc, char** argv) {
         // back and puts the mouse pointer back where it was.
         wchar_t ini[MAX_PATH], hot[64];
         GetModuleFileNameW(nullptr, ini, MAX_PATH);
-        if (wchar_t* slash = wcsrchr(ini, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - ini), L"trayhost.ini");
+        if (wchar_t* slash = wcsrchr(ini, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - ini), L"traypop.ini");
         GetPrivateProfileStringW(L"keys", L"hotkey", L"Win+Shift+B", hot, 64, ini);
         if (_wcsicmp(hot, L"Win+Shift+B") != 0) {
             printf("skip  popup test: a custom hotkey is configured\n");
@@ -657,7 +657,7 @@ int main(int argc, char** argv) {
         GetWindowRect(bar, &before);
         g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         g_taskbarCreatedCount = 0;
-        RunTrayHost(L"--exit");
+        RunTrayPop(L"--exit");
         for (int i = 0; i < 30 && IsWindow(bar); ++i) Pump(100);
         Check(!IsWindow(bar), "restart: the list program closed");
         Pump(300);
@@ -672,11 +672,11 @@ int main(int argc, char** argv) {
         Pump(200);
         Check(Saw(false, WM_LBUTTONUP, kIdLegacy), "restart: that click arrived");
 
-        Check(RunTrayHost(uiArgs), "restart: start the list program again");
+        Check(RunTrayPop(uiArgs), "restart: start the list program again");
         bar = nullptr;
         for (int i = 0; i < 50 && !bar; ++i) {
             Pump(100);
-            bar = FindWindowW(L"TrayHostBar", nullptr);
+            bar = FindWindowW(L"TrayPopWindow", nullptr);
         }
         Pump(700);
         if (!bar) {

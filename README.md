@@ -13,7 +13,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 
 | Part | Replaces | Programs | Folder | State |
 |---|---|---|---|---|
-| Tray | The notification area ("system tray") | `traycore.exe`, `trayhost.exe` | [traypop](traypop) | Works, see [Tray](#tray-traypop) |
+| Tray | The notification area ("system tray") | `traycore.exe`, `traypop.exe` | [traypop](traypop) | Works, see [Tray](#tray-traypop) |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
 | Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
 | File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works, in daily use through Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
@@ -25,7 +25,7 @@ The hotkeys, as they come:
 
 | Hotkey | Program | What it does |
 |---|---|---|
-| Win+Shift+B | `trayhost.exe` | Opens the list of tray icons |
+| Win+Shift+B | `traypop.exe` | Opens the list of tray icons |
 | Win+Shift+Q | `taskpop.exe` | Opens the list of open windows |
 | Win+Shift+G | `notepop.exe` | Chooses the newest notice |
 
@@ -74,9 +74,9 @@ A replacement for the notification area. It shows the tray icons in its own
 list, opened with a hotkey and driven with the keyboard.
 
 The tray part is two programs, built from the [traypop](traypop) folder:
-`traycore.exe`, the recorder, and `trayhost.exe`, the list (its source is
-`traypop.cpp`). The programs keep their first names, so the installed copies,
-`trayhost.ini` and the hotkey stay as they were.
+`traycore.exe`, the recorder, and `traypop.exe`, the list. Until v0.2.0 the list
+was called `trayhost.exe`, with its settings in `trayhost.ini`; rename that
+file to `traypop.ini` to keep them.
 
 It relies on an undocumented Windows mechanism, so a Windows update can break
 it. See [Status](#status) and [Limits](#limits).
@@ -104,10 +104,10 @@ Two programs:
 | Program | What it does | When it runs |
 |---|---|---|
 | `traycore.exe` | Records the tray icons, and what programs put on their taskbar buttons. Shows nothing, has no settings. | From logon to logoff |
-| `trayhost.exe` | The list. Reads the records, draws them, passes clicks on. | Whenever wanted; can be closed and started again |
+| `traypop.exe` | The list. Reads the records, draws them, passes clicks on. | Whenever wanted; can be closed and started again |
 
 ```
- any program                traycore.exe                      trayhost.exe
+ any program                traycore.exe                      traypop.exe
  Shell_NotifyIcon()  --->   hidden "Shell_TrayWnd" window     the list
                             records the icon in shared   -->  reads the records
                             memory, then forwards the         and draws them
@@ -128,7 +128,7 @@ Two programs:
 3. **Clicking.** A tray icon is not a pointer into another program. It is four
    numbers: a window handle, a message number, an icon id and a version. A
    "click" means sending that message to that window with the mouse event in
-   the parameters. The program then opens its own menu. `trayhost.exe` asks
+   the parameters. The program then opens its own menu. `traypop.exe` asks
    `traycore.exe` to do this for the icon the user picked.
 4. **Taskbar buttons.** Programs reach the taskbar's buttons the same way, to
    show a progress bar or a small overlay icon. `traycore.exe` records those
@@ -197,7 +197,7 @@ Needs Visual Studio with the C++ desktop tools (x64). No other dependencies.
 cmd /c ".\traypop\build.bat"
 ```
 
-This makes `traycore.exe`, `trayhost.exe` and `traytest.exe` in the `traypop` folder.
+This makes `traycore.exe`, `traypop.exe` and `traytest.exe` in the `traypop` folder.
 If `traycore.exe` is running *from that folder*, the build cannot replace it;
 close it first with `.\traypop\traycore.exe --exit`.
 
@@ -214,10 +214,10 @@ rights are needed.
    ```powershell
    $dir = 'C:\Tools\noexplorer'
    New-Item -ItemType Directory -Force $dir | Out-Null
-   if (Test-Path "$dir\trayhost.exe") { & "$dir\trayhost.exe" --exit }
+   if (Test-Path "$dir\traypop.exe") { & "$dir\traypop.exe" --exit }
    if (Test-Path "$dir\traycore.exe") { & "$dir\traycore.exe" --exit }
    Start-Sleep -Seconds 1
-   Copy-Item .\traypop\traycore.exe, .\traypop\trayhost.exe, .\traypop\traycore.h $dir
+   Copy-Item .\traypop\traycore.exe, .\traypop\traypop.exe, .\traypop\traycore.h $dir
    ```
 
 2. Create the logon task for the recorder (once). A scheduled task is used
@@ -250,7 +250,7 @@ rights are needed.
    your own shortcut:
 
    ```powershell
-   C:\Tools\noexplorer\trayhost.exe
+   C:\Tools\noexplorer\traypop.exe
    ```
 
    Nothing appears: the list stays hidden until the hotkey (Win+Shift+B).
@@ -280,7 +280,7 @@ notepop is hidden while there are no notices.
 ### Check
 
 ```powershell
-Get-Process traycore, trayhost, taskpop, notepop | Select-Object Name, Id, Path
+Get-Process traycore, traypop, taskpop, notepop | Select-Object Name, Id, Path
 ```
 
 ```powershell
@@ -290,7 +290,7 @@ Get-ScheduledTaskInfo -TaskName 'TrayCore'
 ### Remove
 
 ```powershell
-C:\Tools\noexplorer\trayhost.exe --exit
+C:\Tools\noexplorer\traypop.exe --exit
 ```
 
 ```powershell
@@ -310,7 +310,7 @@ Unregister-ScheduledTask -TaskName 'TrayCore' -Confirm:$false
 ```
 
 Then delete the folder. Nothing else is written anywhere: no registry
-entries, and the only settings files are `trayhost.ini`, `taskpop.ini` and
+entries, and the only settings files are `traypop.ini`, `taskpop.ini` and
 `notepop.ini` next to the programs (each appears when its program first saves
 a setting).
 
@@ -331,9 +331,9 @@ hides them.
 
 A keyboard click moves the mouse pointer onto the icon, because many programs
 open their menu at the pointer, unless that click was seen not to need it.
-`trayhost` learns this per icon and per kind of click: when nothing the click
+`traypop` learns this per icon and per kind of click: when nothing the click
 opens is at the pointer, the click is marked under `[pointer]` in
-`trayhost.ini` (`pangpa.exe#132#0=0`) and leaves the pointer alone from then
+`traypop.ini` (`pangpa.exe#132#0=0`) and leaves the pointer alone from then
 on. That is a panel that opens far away and is moved, a main window of the
 program, or a click that brings up nothing twice in a row (a switch like mute;
 once could be a program too busy to show its menu in time). If such a click
@@ -351,8 +351,8 @@ ignored. Until the program answers (a menu or panel shows, a window takes the
 keyboard, or nothing came), the normal arrow is the "working in background"
 arrow; then the arrow from before comes back, a copy of it kept at the click,
 so an arrow that another program set (a script that hides or changes it) stays
-too. At most 2 s. While the busy arrow shows, `trayhost.ini` has
-`[state] busy=1`; a `trayhost` that ended in the middle of a click finds it when
+too. At most 2 s. While the busy arrow shows, `traypop.ini` has
+`[state] busy=1`; a `traypop` that ended in the middle of a click finds it when
 it starts again and reloads your pointer scheme. With GlobalProtect,
 OneDrive and ShareX the busy arrow showed for 15 to 45 ms.
 
@@ -365,7 +365,7 @@ click (or a menu item) opened keeps the keyboard.
 
 Some programs do not open their menu or panel at the pointer or at their icon,
 but at the taskbar (hidden, at the bottom of the main monitor) or at a place of
-their own. For 1.5 s after a keyboard click, `trayhost` watches for a menu-like
+their own. For 1.5 s after a keyboard click, `traypop` watches for a menu-like
 window the clicked program shows (Windows reports each window it shows, so it
 is moved within about 15 ms): a standard menu, or a borderless popup that
 is not too big.
@@ -391,7 +391,7 @@ menu opens at the bottom right of the main monitor had it moved next to the
 click, and a menu that opens at the pointer was left alone. Explorer's
 Bluetooth icon opens a standard menu at the pointer (about 0.6 s after the
 click), which is left there. Not tried yet on a program running as
-administrator (Windows does not let `trayhost` move its windows).
+administrator (Windows does not let `traypop` move its windows).
 
 GlobalProtect and OneDrive toggle their panel: a click on the icon while the
 program counts the panel as open closes it. From the list, every second click
@@ -400,19 +400,19 @@ OneDrive's had hidden itself while OneDrive still counted it as open. Now:
 
 - A click that brings up nothing within 0.3 s, where the same click on the
   same icon opened something before (a window, panel or menu of that
-  program), only closed it: `trayhost` sends it once more, which opens it. Twice
+  program), only closed it: `traypop` sends it once more, which opens it. Twice
   nothing in a row, and it stops expecting anything from that click. A click
   that only switches something (mute) never opened anything, so it is never
   sent twice. Which clicks open something is kept for every icon in
-  `trayhost.ini`, under `[opens]` (`onedrive.exe#501#0=1`: program, icon id,
+  `traypop.ini`, under `[opens]` (`onedrive.exe#501#0=1`: program, icon id,
   click 0 left / 1 right / 2 double), so switching between icons and restarting
-  `trayhost` forget nothing. GlobalProtect then OneDrive then GlobalProtect then
+  `traypop` forget nothing. GlobalProtect then OneDrive then GlobalProtect then
   OneDrive, each from a fresh list, opened every time, also right after a
   restart.
 - A click that hid a main window of the program (one that was on screen
   before the click, not a menu or panel) is not repeated: that program shows and
   hides its window by the click, and the click did what you asked.
-- After a click, `trayhost` keeps watching while the panel it opened has the
+- After a click, `traypop` keeps watching while the panel it opened has the
   keyboard (not a main window: that is yours from then on). When the panel hides
   itself and leaves the keyboard on its hidden window, the keyboard goes back to
   the window you were in.
@@ -437,7 +437,7 @@ for the list's own menu: keyboard mode, the view, "Show only on the hotkey",
 ### Icons that changed
 
 A program that wants you often changes its tray icon (a red dot, another
-colour). With the list closed nobody sees that, so `trayhost` marks an icon
+colour). With the list closed nobody sees that, so `traypop` marks an icon
 whose picture changed while the list was closed: an orange dot and an orange
 title in the list, and the list opens with that icon selected. If
 [notepop](#notices-notepop) is running, the icon also appears as a small
@@ -472,9 +472,9 @@ your attention, which would otherwise count as "changes often".
 ### Options
 
 ```
-trayhost.exe [--log FILE] [--pos RIGHT BOTTOM] [--keys]
+traypop.exe [--log FILE] [--pos RIGHT BOTTOM] [--keys]
              [--hotkey COMBO] [--view list|bar] [--popup on|off]
-trayhost.exe --exit              close the list (traycore keeps running)
+traypop.exe --exit              close the list (traycore keeps running)
 
 traycore.exe [--log FILE] [--no-broadcast]
 traycore.exe --exit              close the recorder
@@ -487,7 +487,7 @@ traycore.exe --exit              close the recorder
 - `--log FILE` writes what the program sees and does; useful to find out why
   an icon is missing.
 
-Settings are kept in `trayhost.ini` next to `trayhost.exe`:
+Settings are kept in `traypop.ini` next to `traypop.exe`:
 
 ```ini
 [bar]
@@ -614,7 +614,7 @@ A picture in the strip could go wrong when a program sent its new picture
 twice in a row (a keyboard layout script does): `traycore` makes a new icon
 handle for each one and destroys the one before, and `notepop` was given a
 handle that was gone by the time it copied the picture. It then showed its
-default picture, a blue "i". Now `trayhost` hands over a copy of its own, and
+default picture, a blue "i". Now `traypop` hands over a copy of its own, and
 `notepop` keeps the picture it has when a copy fails. A script that sends each
 new picture twice lost 6 of 60 before and none of 180 after.
 
@@ -659,7 +659,7 @@ Not checked yet:
 |---|---|
 | [traycore.h](traypop/traycore.h) | The protocol: shared memory layout and commands |
 | [traycore.cpp](traypop/traycore.cpp) | The recorder |
-| [traypop.cpp](traypop/traypop.cpp) | The list (`trayhost.exe`) |
+| [traypop.cpp](traypop/traypop.cpp) | The list |
 | [traytest.cpp](traypop/traytest.cpp) | End-to-end test |
 | [build.bat](traypop/build.bat) | Builds all three programs |
 
@@ -676,7 +676,7 @@ A list of the open windows that pops up on a hotkey. It does what the row of
 window buttons on the taskbar did: shows what is open, and switches to it.
 
 This is a first version, made to try the idea. It is deliberately a separate
-program from `trayhost.exe`.
+program from `traypop.exe`.
 
 ## How taskpop works
 
@@ -740,7 +740,7 @@ by hand, or add your own shortcut. To end it:
 | Home / End, PgUp / PgDn | First / last, one page |
 | Enter or Space | Switch to the window (restores it if it is minimized) |
 | Delete | Close the window; the list stays open |
-| Tab | Close the list and open the tray list (`trayhost`) in its place; without `trayhost` running, select the next window (Shift+Tab the one before) |
+| Tab | Close the list and open the tray list (`traypop`) in its place; without `traypop` running, select the next window (Shift+Tab the one before) |
 | Esc | Close the list, give the keyboard back |
 
 A line under the list names these keys; `hints=0` under `[list]` in
@@ -846,8 +846,8 @@ when to show it, when to take it away, and what happens when it is chosen.
   notices come and go. The hotkey passes them by, and both mouse buttons are
   passed to the sender.
 
-Who sends notices today: `taskpop` for a flashing window (a card), `trayhost`
-for a tray icon that changed its picture (icon only). `trayhost` also keeps
+Who sends notices today: `taskpop` for a flashing window (a card), `traypop`
+for a tray icon that changed its picture (icon only). `traypop` also keeps
 tray icons that change often as live items
 ([three modes](#three-modes-for-an-icon)). Both work without notepop; the
 marks in their lists do not depend on it.
@@ -897,8 +897,8 @@ updates it. `NotePopShow` returns false when notepop is not running. Nothing is
 queued.
 
 Checked with a script: a notice from the command line, the corner, the card
-shrinking to an icon, right-click, and the notices of `taskpop` and `trayhost`.
-Live items were checked through `trayhost`. Not checked: several notices at
+shrinking to an icon, right-click, and the notices of `taskpop` and `traypop`.
+Live items were checked through `traypop`. Not checked: several notices at
 once, live items next to notices, the hotkey, other corners, mixed DPI.
 
 # Taskbar button extras: what was found

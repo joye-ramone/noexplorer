@@ -13,7 +13,7 @@
 //
 //   It shows nothing and has no settings. It is meant to start at logon and run
 //   until logoff, so that the records are complete; programs that display the
-//   icons (trayhost.exe) can come and go.
+//   icons (traypop.exe) can come and go.
 //
 // Usage
 //   traycore.exe [--log FILE] [--no-broadcast]

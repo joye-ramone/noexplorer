@@ -1,4 +1,4 @@
-// traypop.cpp (builds trayhost.exe) - shows the notification-area ("system tray") icons in a list of its
+// traypop.cpp - shows the notification-area ("system tray") icons in a list of its
 // own, for Windows 10/11 with the taskbar hidden.
 //
 // How it works
@@ -16,7 +16,7 @@
 //                   program's file name
 //   bar             a single row of icons
 //   Switch with "Vertical list with titles" in the bar's own menu; the choice
-//   is kept in trayhost.ini. --view picks one for a single run.
+//   is kept in traypop.ini. --view picks one for a single run.
 //
 // Show only on the hotkey (default)
 //   The bar stays hidden. The hotkey opens it in the middle of the monitor of
@@ -40,11 +40,11 @@
 //   submenu), stays where its program puts it.
 //   Tab closes the list and opens taskpop's list of windows in its place, when
 //   taskpop.exe is running (without it Tab selects the next icon).
-//   Under the list a few lines name these keys; [bar] hints=0 in trayhost.ini
+//   Under the list a few lines name these keys; [bar] hints=0 in traypop.ini
 //   hides them.
 //   Switch off with "Show only on the hotkey, centred" in the bar's own menu:
 //   then the bar is always visible at the place it was dragged to. The choice
-//   is kept in trayhost.ini; --popup picks one for a single run. Without a
+//   is kept in traypop.ini; --popup picks one for a single run. Without a
 //   working hotkey the bar stays visible.
 //
 // Icons that changed
@@ -53,7 +53,7 @@
 //   running it also shows the icon as a small notice (notepop.h); choosing
 //   the notice opens the bar. Closing the bar clears all marks. The pixels
 //   are compared, because programs send the same picture again and again.
-//   In trayhost.ini, [marks] changed=0 turns this off.
+//   In traypop.ini, [marks] changed=0 turns this off.
 //
 //   Each icon is in one of three modes:
 //     normal  marked when it changes, as above
@@ -70,11 +70,11 @@
 //   the bar opens.
 //
 // Usage
-//   trayhost.exe [--log FILE] [--pos RIGHT BOTTOM] [--keys]
+//   traypop.exe [--log FILE] [--pos RIGHT BOTTOM] [--keys]
 //                [--hotkey COMBO] [--view list|bar] [--popup on|off]
-//   trayhost.exe --exit        close the running instance (traycore keeps running)
+//   traypop.exe --exit        close the running instance (traycore keeps running)
 //
-//   --hotkey sets the global hotkey and remembers it in trayhost.ini, for
+//   --hotkey sets the global hotkey and remembers it in traypop.ini, for
 //   example "Ctrl+Alt+T", "Win+F12" or "none". The default is Win+Shift+B.
 //   It also works while the host is running: the running host switches over.
 //   Keys other than F1-F24 need Ctrl, Alt or Win.
@@ -89,7 +89,7 @@
 //   "Not usable" entry names those.
 //
 // Keyboard
-//   The global hotkey, or starting trayhost.exe while it is already running
+//   The global hotkey, or starting traypop.exe while it is already running
 //   (or starting it with --keys), gives the bar the keyboard. The hotkey
 //   pressed again gives it back.
 //     Up / Down or Left / Right, Home / End   select an icon
@@ -122,7 +122,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
-static const wchar_t kBarClass[] = L"TrayHostBar";
+static const wchar_t kBarClass[] = L"TrayPopWindow";
 
 enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4, kTimerClickClose = 8, kTimerAfterClick = 16, kTimerCatch = 32, kTimerBusy = 64 };
 enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104 };
@@ -220,7 +220,7 @@ static UINT g_often = 5;                   // setting: this many changes within 
 static UINT g_stillSec = 600;              // setting: a live icon that did not change for this long is ordinary again
 static HWND g_notepop;                     // notepop's window when last looked
 static UINT g_msgChosen;                  // notepop: the user chose one of our notices
-static UINT g_msgOpen;                    // another tool asks for the list ("TrayHost.Open"; taskpop sends it on Tab)
+static UINT g_msgOpen;                    // another tool asks for the list ("TrayPop.Open"; taskpop sends it on Tab)
 static UINT g_msgOpenWindows;             // what opens taskpop's list ("TaskPop.Open")
 static bool g_hints = true;               // setting [bar] hints=0: no key hints under the list
 
@@ -1099,7 +1099,7 @@ static void UndoHideAtOnce() {
 // keyboard, or nothing came), the normal arrow is the "working in background"
 // arrow, at most 2 s. Then the arrow from before comes back: a copy of it is kept,
 // so that an arrow another program set (a script that hides or changes it) stays.
-// [state] busy=1 in the ini while it shows: a trayhost that ended in the middle
+// [state] busy=1 in the ini while it shows: a traypop that ended in the middle
 // reloads the pointer scheme when it starts again.
 static bool g_busy = false;
 static HCURSOR g_arrowBefore = nullptr;
@@ -1416,12 +1416,12 @@ static bool g_keyClickAgain = false;  // it was the repeat of a click that broug
 static std::wstring g_keyClickExe;     // program of its icon, lower case
 // Keyboard clicks that opened something of the clicked program (a window, a panel
 // or a menu), for every icon: "onedrive.exe#501#0" is program, icon id and click
-// (0 left, 1 right, 2 double). Kept in trayhost.ini under [opens], so that neither
-// switching between icons nor a restart of trayhost forgets one.
+// (0 left, 1 right, 2 double). Kept in traypop.ini under [opens], so that neither
+// switching between icons nor a restart of traypop forgets one.
 static std::vector<std::wstring> g_openers;
 // Keyboard clicks that do not need the mouse pointer on the icon: nothing they
 // opened was at the pointer (a switch like mute, a main window, a panel far away).
-// trayhost.ini, [pointer], "key=0". A click not listed gets the pointer moved.
+// traypop.ini, [pointer], "key=0". A click not listed gets the pointer moved.
 static std::vector<std::wstring> g_noPointer;
 
 // "" when the program is not known: icons of unknown programs would share keys
@@ -1815,7 +1815,7 @@ static void CatchWindow(HWND h, ULONGLONG now) {
     y = std::max((int)a.top, std::min(y, (int)a.bottom - ht));
     // Listed before the move, so that nothing else counts as the first. The move is
     // asked for without waiting: a program that hangs right after showing its panel
-    // does not hang trayhost. The check 400 ms later says whether it happened.
+    // does not hang traypop. The check 400 ms later says whether it happened.
     const size_t i = g_caught.size();
     g_caught.push_back(c);
     const BOOL ok = SetWindowPos(h, nullptr, x, y, 0, 0,
@@ -2538,7 +2538,7 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
     g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
     ReadMarkSettings();
     ReadListSettings();
-    g_msgOpen = RegisterWindowMessageW(L"TrayHost.Open");
+    g_msgOpen = RegisterWindowMessageW(L"TrayPop.Open");
     g_msgOpenWindows = RegisterWindowMessageW(L"TaskPop.Open");
     g_notepop = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr); // CheckLive() notices when another one starts
 
@@ -2550,12 +2550,12 @@ static int RunHost(HINSTANCE inst, const Options& opt) {
     wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
 
-    // A busy pointer left behind by a trayhost that ended in the middle of a click.
+    // A busy pointer left behind by a traypop that ended in the middle of a click.
     if (GetPrivateProfileIntW(L"state", L"busy", 0, g_iniPath.c_str())) {
         SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
         WritePrivateProfileStringW(L"state", nullptr, nullptr, g_iniPath.c_str());
     }
-    g_bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kBarClass, L"Tray host", WS_POPUP, 0, 0,
+    g_bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kBarClass, L"traypop", WS_POPUP, 0, 0,
                             0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_bar) {
         cleanup();
@@ -2624,11 +2624,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                                       L"\" was not understood, so the hotkey was not changed.\n\n"
                                       L"Examples: Ctrl+Alt+T, Win+Shift+B, Win+F12, none.\n"
                                       L"Keys other than F1-F24 need Ctrl, Alt or Win.";
-            MessageBoxW(nullptr, text.c_str(), L"Tray host", MB_OK | MB_ICONWARNING);
+            MessageBoxW(nullptr, text.c_str(), L"traypop", MB_OK | MB_ICONWARNING);
         }
     }
 
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\TrayHost.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\TrayPop.SingleInstance");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         // Already running. With --hotkey, the running host switches to the new hotkey.
         // Opened with no arguments (or --keys), it gives the running bar the keyboard.

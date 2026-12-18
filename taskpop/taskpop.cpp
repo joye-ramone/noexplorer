@@ -19,8 +19,8 @@
 //   the keyboard.
 //     Up / Down                    select a window (wraps around)
 //     Home / End, PgUp / PgDn      first / last, one page
-//     Tab                          close the list and open trayhost's list of
-//                                  tray icons in its place, when trayhost.exe is
+//     Tab                          close the list and open traypop's list of
+//                                  tray icons in its place, when traypop.exe is
 //                                  running (without it: select the next window,
 //                                  Shift+Tab the one before)
 //     Enter or Space               switch to the window (restores it if minimized)
@@ -108,8 +108,8 @@ static HWND g_wnd;
 static std::vector<Attention> g_attention;
 static UINT g_msgShell;  // Windows' reports about top-level windows ("SHELLHOOK")
 static UINT g_msgChosen; // notepop: the user chose one of our notices
-static UINT g_msgOpen;     // another tool asks for the list ("TaskPop.Open"; trayhost sends it on Tab)
-static UINT g_msgOpenTray; // what opens trayhost's list ("TrayHost.Open")
+static UINT g_msgOpen;     // another tool asks for the list ("TaskPop.Open"; traypop sends it on Tab)
+static UINT g_msgOpenTray; // what opens traypop's list ("TrayPop.Open")
 static bool g_hints = true; // setting [list] hints=0: no key hints under the list
 static std::vector<Row> g_rows;
 static int g_sel;     // selected row
@@ -450,8 +450,8 @@ static const Hint kHints[] = {
 static std::vector<HintPlace> g_hintPlaces;
 static int g_hintsTop; // y of the line above the hints
 
-// trayhost's window, when trayhost.exe is running: Tab goes to its list.
-static HWND TrayList() { return FindWindowW(L"TrayHostBar", nullptr); }
+// traypop's window, when traypop.exe is running: Tab goes to its list.
+static HWND TrayList() { return FindWindowW(L"TrayPopWindow", nullptr); }
 
 // Puts the hints in lines, as many to a line as "width" holds, and returns the
 // height they take (0 when they are switched off). "width" grows when a single
@@ -691,7 +691,7 @@ static void MoveSelection(int delta, bool wrap) {
     LogSelection();
 }
 
-// Tab: closes this list and opens trayhost's list of tray icons in its place.
+// Tab: closes this list and opens traypop's list of tray icons in its place.
 static void SwitchToTrayList() {
     const HWND tray = TrayList();
     if (!tray) return;
@@ -710,7 +710,7 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
     case VK_UP: MoveSelection(-1, true); break;
     case VK_DOWN: MoveSelection(1, true); break;
     case VK_TAB:
-        // With trayhost running Tab goes to its list. A Tab that is still held down
+        // With traypop running Tab goes to its list. A Tab that is still held down
         // from there does nothing, or the two lists would take turns.
         if (!TrayList()) MoveSelection(shift ? -1 : 1, true);
         else if (!repeat) SwitchToTrayList();
@@ -936,7 +936,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GoToWindow((HWND)wp);
         return 0;
     }
-    if (g_msgOpen && msg == g_msgOpen) { // trayhost, on Tab: open the list in its place
+    if (g_msgOpen && msg == g_msgOpen) { // traypop, on Tab: open the list in its place
         ShowList();
         return 0;
     }
@@ -1095,7 +1095,7 @@ static int Run(HINSTANCE inst, const Options& opt) {
 
     g_msgChosen = RegisterWindowMessageW(NOTEPOP_CHOSEN_MSG);
     g_msgOpen = RegisterWindowMessageW(L"TaskPop.Open");
-    g_msgOpenTray = RegisterWindowMessageW(L"TrayHost.Open");
+    g_msgOpenTray = RegisterWindowMessageW(L"TrayPop.Open");
     g_msgShell = RegisterWindowMessageW(L"SHELLHOOK");
     const BOOL hooked = RegisterShellHookWindow(g_wnd); // to hear about flashing windows
     ApplyHotkey(ReadHotkeySetting());

@@ -17,7 +17,7 @@
 //   list).
 //
 //   A program can also keep live items in the strip: icons that are not notices
-//   and stay until the program takes them away (trayhost does this for tray
+//   and stay until the program takes them away (traypop does this for tray
 //   icons that change often). They have no orange line and sit at the corner
 //   end of the strip, so they do not move when notices come and go.
 //
