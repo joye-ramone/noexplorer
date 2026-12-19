@@ -74,6 +74,10 @@ noexplorer_program(taskpop  WIN32 taskpop/taskpop.cpp)
 noexplorer_program(notepop  WIN32 notepop/notepop.cpp)
 noexplorer_program(volpop   WIN32 volpop/volpop.cpp)
 
+# notepop looks for new versions, for all of them. Vendored, unmodified; see its VERSION.txt.
+target_sources(notepop PRIVATE third_party/ghupdate/update.cpp)
+target_include_directories(notepop PRIVATE third_party)
+
 # Test programs, not part of a release. Both are run by hand: they need a desktop.
 noexplorer_program(traytest CONSOLE traypop/traytest.cpp)
 noexplorer_program(dlgtest  CONSOLE filedlg/dlgtest.cpp)

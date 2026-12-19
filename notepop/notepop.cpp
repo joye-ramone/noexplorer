@@ -38,6 +38,12 @@
 //   icons that change often). They have no orange line and sit at the corner
 //   end of the strip, so they do not move when notices come and go.
 //
+//   New versions: notepop looks for them on GitHub, for all the programs in its
+//   folder, once a day if the user said so (a notice asks) or when NP_UPDATE
+//   asks for it. It says what it found with notices of its own. A message box
+//   comes only after the user chose one or asked; nothing is installed without
+//   its "Yes". third_party/ghupdate does the rest.
+//
 // Use
 //     click on a notice         choose it (the sender acts on it)
 //     the hotkey                choose the newest notice
@@ -47,6 +53,7 @@
 // Usage
 //   notepop.exe [--log FILE] [--hotkey COMBO]
 //   notepop.exe --exit                  close the running instance
+//   notepop.exe --update                make the running instance look for a new version
 //   notepop.exe --show TITLE [TEXT]     show a notice in the running instance
 //                                       (for scripts; it goes away when chosen)
 //
@@ -64,6 +71,8 @@
 //     ttl=30                    seconds a notice stays; 0 = until its sender takes it away
 //     [keys]
 //     hotkey=Win+Shift+G
+//     [update]
+//     check=yes                 look for a new version once a day; no = do not; not there = ask
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -75,9 +84,12 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 #include "notepop.h"
+#include "version.h"
+#include <ghupdate/update.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -94,8 +106,8 @@ static const int kDefaultTtlSec = 30;  // how long a notice stays at all
 static const UINT kTickMs = 250;
 static const size_t kMaxItems = 12;    // older notices make room for new ones
 enum { kHotkeyId = 1 };
-enum { kTimerTick = 1 };
-enum : UINT { kMsgReloadHotkey = WM_APP + 20 };
+enum { kTimerTick = 1, kTimerUpdate = 2 };
+enum : UINT { kMsgReloadHotkey = WM_APP + 20, kMsgUpdate = WM_APP + 21 };
 
 struct Item { // one notice
     HWND sender = nullptr;
@@ -521,6 +533,173 @@ static void Tick() {
 }
 
 // ---------------------------------------------------------------------------
+// New versions
+// ---------------------------------------------------------------------------
+
+static const wchar_t kVersion[] = L"" NOEXPLORER_VERSION_TEXT;
+static const UINT kLookMs = 60 * 60 * 1000; // how often it is looked whether the daily check is due
+static const UINT64 kUpdateKey = 1;         // our own notice; its sender is g_wnd
+
+static std::unique_ptr<ghupdate::Updater> g_updater;
+static bool g_updating;      // it installs, it does not only look
+static bool g_updateTried;   // what it said last was about installing
+static bool g_updateAsked;   // the user waits for the answer
+static bool g_updateBox;     // a message box of ours is open
+
+static void RemoveUpdateNotice() {
+    RemoveAt(FindItem(g_wnd, kUpdateKey), L"update");
+    Layout();
+}
+
+// Always as a new card, also when the last one has shrunk to its icon.
+static void ShowUpdateNotice(const std::wstring& title, const std::wstring& text) {
+    RemoveAt(FindItem(g_wnd, kUpdateKey), L"update");
+    NotePopNotice notice = {};
+    notice.size = sizeof(notice);
+    notice.key = kUpdateKey;
+    notice.sender = (UINT32)(UINT_PTR)g_wnd;
+    lstrcpynW(notice.title, title.c_str(), ARRAYSIZE(notice.title));
+    lstrcpynW(notice.text, text.c_str(), ARRAYSIZE(notice.text));
+    ShowNotice(notice);
+}
+
+// Only after the user chose our notice or asked. Returns 0 when notepop was closed meanwhile.
+static int UpdateBox(const std::wstring& text, UINT type) {
+    RemoveUpdateNotice();
+    g_updateBox = true;
+    const int answer = MessageBoxW(nullptr, text.c_str(), L"noexplorer updates", type | MB_SETFOREGROUND | MB_TOPMOST);
+    g_updateBox = false;
+    return IsWindow(g_wnd) ? answer : 0;
+}
+
+// "yes", "no", or "" when the question was not answered yet.
+static std::wstring UpdateSetting() {
+    wchar_t buf[8];
+    GetPrivateProfileStringW(L"update", L"check", L"", buf, ARRAYSIZE(buf), g_iniPath.c_str());
+    return buf;
+}
+
+// Without a file that can take the answer the question would come back at every start.
+static bool CanSaveSettings() {
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE file = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, share, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) // it would be made: try that
+        file = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE | DELETE, share, nullptr, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+// Not while something about the last answer is on the screen.
+static void CheckUpdatesIfDue() {
+    if (!g_updateBox && FindItem(g_wnd, kUpdateKey) < 0 && _wcsicmp(UpdateSetting().c_str(), L"yes") == 0)
+        g_updater->check_if_due(g_wnd, kMsgUpdate);
+}
+
+// Once at start.
+static void StartUpdates() {
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    ghupdate::Config config;
+    config.owner = L"joye-ramone";
+    config.repo = L"noexplorer";
+    config.version = kVersion;
+    config.prereleases = true; // all releases are marked as that so far
+    if (n > 0 && n < MAX_PATH) {
+        const std::wstring self(path, n), dir = self.substr(0, self.find_last_of(L'\\') + 1);
+        config.files.push_back({L"notepop.exe", self});
+        for (const wchar_t* name : {L"taskpop.exe", L"traypop.exe", L"traycore.exe", L"volpop.exe"})
+            config.files.push_back({name, dir + name});
+    }
+    g_updater = std::make_unique<ghupdate::Updater>(std::move(config));
+    g_updater->clean_up(); // what the last update has left
+    SetTimer(g_wnd, kTimerUpdate, kLookMs, nullptr);
+    if (UpdateSetting().empty() && wcscmp(kVersion, L"0.0.0") != 0 && CanSaveSettings())
+        ShowUpdateNotice(L"noexplorer updates", L"Look for new versions once a day? Click to answer");
+    else
+        CheckUpdatesIfDue();
+}
+
+static void AskAboutDailyCheck() {
+    const int answer = UpdateBox(L"Look for a new version of noexplorer once a day?\n\n"
+                                 L"notepop then asks github.com, which sees the address of this computer. "
+                                 L"A new version is installed only when you say so.\n\n"
+                                 L"The answer is kept in notepop.ini: check, in [update].",
+                                 MB_YESNO | MB_ICONQUESTION);
+    if (answer != IDYES && answer != IDNO) return;
+    WritePrivateProfileStringW(L"update", L"check", answer == IDYES ? L"yes" : L"no", g_iniPath.c_str());
+    CheckUpdatesIfDue();
+}
+
+// What the last check or installation came to, in a message box.
+static void TellUpdateResult() {
+    const ghupdate::State state = g_updater->state();
+    const std::wstring name = L"noexplorer " + state.release.version;
+    switch (state.status) {
+    case ghupdate::Status::Available: {
+        const std::wstring text = name + L" is available. This is " + kVersion + L".\n\n" +
+                                  (state.writable ? L"Install it? The programs that are running go on as they are; "
+                                                    L"the new ones run from the next start."
+                                                  : L"The folder of the programs cannot be written to, so the new version has "
+                                                    L"to be put there by hand. Open its page?") +
+                                  L"\n\nWhat is new:\n" + state.release.page;
+        if (UpdateBox(text, MB_YESNO | MB_ICONQUESTION) != IDYES) break;
+        if (!state.writable) {
+            ShellExecuteW(nullptr, nullptr, state.release.page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (g_updater->install(g_wnd, kMsgUpdate)) {
+            g_updating = true;
+            ShowUpdateNotice(L"Getting " + name, L"from github.com");
+        }
+        break;
+    }
+    case ghupdate::Status::Installed:
+    case ghupdate::Status::RestartNeeded:
+        UpdateBox(name + L" is installed.\n\nEach program runs the new version when it is started again: "
+                         L"close it with --exit and start it, or sign out and in.",
+                  MB_OK | MB_ICONINFORMATION);
+        break;
+    case ghupdate::Status::UpToDate:
+        UpdateBox(L"This is noexplorer " + std::wstring(kVersion) + L".\n\n" + ghupdate::text(state.status), MB_OK | MB_ICONINFORMATION);
+        break;
+    default:
+        UpdateBox(std::wstring(g_updateTried ? L"noexplorer could not be updated." : L"Could not check for updates.") + L"\n\n" +
+                      ghupdate::text(state.status) + (state.error ? L" (" + std::to_wstring(state.error) + L")" : std::wstring()),
+                  MB_OK | MB_ICONWARNING);
+    }
+}
+
+// NP_UPDATE. What runs already, runs on: its answer is as good.
+static void CheckForUpdates() {
+    if (g_updateBox) return;
+    g_updater->check(g_wnd, kMsgUpdate);
+    g_updateAsked = true;
+    if (!g_updating) ShowUpdateNotice(L"noexplorer updates", L"Asking github.com for a newer version...");
+}
+
+// kMsgUpdate: a check or an installation is done.
+static void OnUpdate() {
+    const ghupdate::State state = g_updater->state();
+    const std::wstring name = L"noexplorer " + state.release.version;
+    Log(L"updates: %s (%lu) %s", ghupdate::text(state.status), state.error, state.release.version.c_str());
+    const bool asked = g_updateAsked && !g_updating;
+    g_updateTried = g_updating;
+    g_updating = g_updateAsked = false;
+    if (asked && !g_updateBox) TellUpdateResult();
+    else if (state.status == ghupdate::Status::Available) ShowUpdateNotice(name + L" is available", L"Click to install it");
+    else if (state.status == ghupdate::Status::Installed) ShowUpdateNotice(name + L" is installed", L"Runs when the programs are started again");
+    else if (g_updateTried) ShowUpdateNotice(L"noexplorer could not be updated", L"Click to see why");
+    // a check that found nothing is not worth a word
+}
+
+// The user chose our notice.
+static void OnUpdateChosen() {
+    if (g_updateBox) return;
+    if (g_updater->busy()) RemoveUpdateNotice(); // "Asking...", "Getting...": its end is told
+    else if (g_updater->state().status == ghupdate::Status::Idle) AskAboutDailyCheck();
+    else TellUpdateResult();
+}
+
+// ---------------------------------------------------------------------------
 // Hotkey
 // ---------------------------------------------------------------------------
 
@@ -718,6 +897,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout(); // Explorer has started: the strip gets the new taskbar as its owner
         return 0;
     }
+    if (msg == g_msgChosen && g_updater) { // one of our own notices
+        OnUpdateChosen();
+        return 0;
+    }
     switch (msg) {
     case WM_COPYDATA: {
         const COPYDATASTRUCT* data = (const COPYDATASTRUCT*)lp;
@@ -740,6 +923,12 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_items[i].sender == (HWND)wp) RemoveAt(i, L"sender cleared");
         Layout();
         return 1;
+    case NP_UPDATE:
+        if (g_updater) CheckForUpdates();
+        return 0;
+    case kMsgUpdate:
+        if (g_updater) OnUpdate();
+        return 0;
     case WM_HOTKEY:
         if (wp == kHotkeyId) { // the newest notice; live items are not notices
             for (int i = (int)g_items.size() - 1; i >= 0; --i) {
@@ -754,6 +943,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == kTimerTick) Tick();
+        if (wp == kTimerUpdate) CheckUpdatesIfDue();
         return 0;
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
@@ -765,6 +955,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (g_hotRegistered) UnregisterHotKey(hwnd, kHotkeyId);
         g_hotRegistered = false;
+        g_updater.reset(); // waits for an exchange of files that has begun
         PostQuitMessage(0);
         return 0;
     }
@@ -777,6 +968,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 struct Options {
     bool exit = false;
+    bool update = false;
     bool show = false;
     bool hasHotkey = false;
     std::wstring hotkey, logPath, showTitle, showText;
@@ -791,6 +983,8 @@ static Options ParseCommandLine() {
         const std::wstring a = argv[i];
         if (a == L"--exit") {
             opt.exit = true;
+        } else if (a == L"--update") {
+            opt.update = true;
         } else if (a == L"--hotkey" && i + 1 < argc) {
             opt.hotkey = argv[++i];
             opt.hasHotkey = true;
@@ -856,6 +1050,7 @@ static int Run(HINSTANCE inst, const Options& opt) {
                                   L"notepop.exe --hotkey Ctrl+Alt+G";
         MessageBoxW(nullptr, text.c_str(), L"Note pop", MB_OK | MB_ICONWARNING);
     }
+    if (IsWindow(g_wnd)) StartUpdates();
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -881,6 +1076,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     if (opt.exit) {
         if (HWND running = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr)) PostMessageW(running, WM_CLOSE, 0, 0);
+        return 0;
+    }
+    if (opt.update) {
+        NotePopCheckUpdates();
         return 0;
     }
     if (opt.show) // a notice from a script: nobody answers for it, so it goes away when chosen

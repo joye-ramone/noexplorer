@@ -48,6 +48,10 @@
 //   lParam = NOTEPOP_BUTTON_LEFT or NOTEPOP_BUTTON_RIGHT. Only the sender takes
 //   a live item away. Showing a key again with other flags turns a notice into
 //   a live item or back.
+//
+// NEW VERSIONS
+//   notepop also looks for new versions of these programs. NotePopCheckUpdates()
+//   makes it look now; "Check for updates" in the lists' menus does this.
 
 #pragma once
 #include <windows.h>
@@ -78,6 +82,7 @@ struct NotePopNotice {
 // with dwData = NOTEPOP_SHOW and a NotePopNotice; the answer is 1 when it was taken.
 #define NP_REMOVE (WM_APP + 1) // wParam = sender window, lParam = key
 #define NP_CLEAR  (WM_APP + 2) // wParam = sender window
+#define NP_UPDATE (WM_APP + 3) // look for a new version now, and say what came of it
 
 static_assert(sizeof(LPARAM) == 8, "notepop's commands need a 64-bit program");
 
@@ -103,4 +108,13 @@ inline void NotePopRemove(HWND sender, UINT64 key) {
 
 inline void NotePopClear(HWND sender) {
     if (const HWND pop = FindWindowW(NOTEPOP_WINDOW_CLASS, NULL)) PostMessageW(pop, NP_CLEAR, (WPARAM)sender, 0);
+}
+
+inline void NotePopCheckUpdates() {
+    const HWND pop = FindWindowW(NOTEPOP_WINDOW_CLASS, NULL);
+    if (!pop) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(pop, &pid);
+    AllowSetForegroundWindow(pid); // its answer is a message box
+    PostMessageW(pop, NP_UPDATE, 0, 0);
 }

@@ -107,7 +107,7 @@ static const wchar_t kWindowClass[] = L"TaskPopWindow";
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+Q";
 enum { kHotkeyId = 1 };
 enum { kTimerRefresh = 1, kTimerAttention = 2 };
-enum { kCmdHints = 1, kCmdExit = 2 };
+enum { kCmdHints = 1, kCmdExit = 2, kCmdUpdate = 3 };
 enum : UINT { kMsgShow = WM_APP + 1, kMsgReloadHotkey = WM_APP + 2 };
 
 struct Row { // one open window
@@ -1180,6 +1180,9 @@ static void ShowTitleMenu() {
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | (g_hints ? MF_CHECKED : 0), kCmdHints, L"Key hints under the list");
+    const bool notepop = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr) != nullptr; // it looks for all of us
+    AppendMenuW(menu, MF_STRING | (notepop ? 0 : MF_GRAYED), kCmdUpdate,
+                notepop ? L"Check for updates" : L"Check for updates  (notepop.exe is not running)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
     const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_wnd, nullptr);
@@ -1189,6 +1192,7 @@ static void ShowTitleMenu() {
         WritePrivateProfileStringW(L"list", L"hints", g_hints ? L"1" : L"0", g_iniPath.c_str());
         if (g_shown) Layout();
     }
+    if (cmd == kCmdUpdate) NotePopCheckUpdates();
     if (cmd == kCmdExit) PostMessageW(g_wnd, WM_CLOSE, 0, 0);
 }
 

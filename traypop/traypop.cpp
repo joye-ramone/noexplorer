@@ -141,7 +141,7 @@
 static const wchar_t kBarClass[] = L"TrayPopWindow";
 
 enum { kTimerCore = 1, kTimerHover = 2, kTimerRegain = 4, kTimerClickClose = 8, kTimerAfterClick = 16, kTimerCatch = 32, kTimerBusy = 64 };
-enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104, kCmdHints = 105 };
+enum { kCmdReload = 100, kCmdExit = 101, kCmdKeys = 102, kCmdView = 103, kCmdPopup = 104, kCmdHints = 105, kCmdUpdate = 106 };
 enum { kHotkeyId = 1 };
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+B";
 static const UINT kMsgEnterKeys = WM_APP + 10; // posted to the bar: enter keyboard mode
@@ -2270,6 +2270,9 @@ static void ShowBarMenu(HWND hwnd) {
     } else {
         DestroyMenu(unlisted);
     }
+    const bool notepop = FindWindowW(NOTEPOP_WINDOW_CLASS, nullptr) != nullptr; // it looks for all of us
+    AppendMenuW(menu, MF_STRING | (notepop ? 0 : MF_GRAYED), kCmdUpdate,
+                notepop ? L"Check for updates" : L"Check for updates  (notepop.exe is not running)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
     const HWND before = GetForegroundWindow();
@@ -2303,6 +2306,7 @@ static void ShowBarMenu(HWND hwnd) {
         }
     }
     if (cmd == kCmdReload) SendCore(TC_RELOAD, 0, 0); // every program registers its icons again
+    if (cmd == kCmdUpdate) NotePopCheckUpdates();
     if (cmd == kCmdExit) DestroyWindow(hwnd);
 }
 

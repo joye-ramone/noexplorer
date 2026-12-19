@@ -5,7 +5,9 @@
 Small tools for using Windows with Explorer's taskbar hidden. Each tool
 replaces one thing the taskbar did, is opened with a hotkey, and is driven
 with the keyboard. Plain Win32 C++, one source file per program (what the two
-lists share is in [common/poplist.h](common/poplist.h)), no dependencies.
+lists share is in [common/poplist.h](common/poplist.h)), no dependencies
+(looking for [new versions](#updates) is done by a small module in
+[third_party/ghupdate](third_party/ghupdate)).
 
 **This is a collection of proofs of concept.** Each feature is tried out as its
 own small program, to find out whether it can be rebuilt outside Explorer with
@@ -53,6 +55,34 @@ A release is made by pushing a tag that starts with `v` (for example
 with Visual Studio on GitHub's Windows runner, checks that each of the five
 programs has the version of the tag, and attaches the zip and the programs.
 Every push to `main` builds too, and keeps the programs as a workflow artifact.
+
+## Updates
+
+`notepop.exe` can look for a new version on GitHub, for all the programs in its
+folder. At its first start a notice asks whether to do that every day; click it
+to answer. While there is no answer it asks once at each start. `check=yes` or
+`no` under `[update]` in `notepop.ini` changes it later.
+
+- When the daily check finds a new version, a notice says so. A click on it asks
+  whether to install it. Like every notice it goes away after 30 seconds; it
+  comes again at the next day's check.
+- **Check for updates** looks at any time, whatever the setting. It is in the
+  menu of traypop's list (right-click) and of taskpop's title line; the same is
+  `notepop.exe --update`. It needs a running `notepop.exe`.
+- An update downloads the new programs, compares them with the checksums GitHub
+  has for them, and replaces those of the five that are in the folder: all of
+  them, or none. Nothing is installed without a "Yes". The running programs go
+  on as they are; each runs the new version when it is started again
+  ([below](#the-other-programs), or by signing out and in). The old files stay as
+  `*.old` until `notepop.exe` is started again.
+- The settings, the two headers and the Windhawk mod are not touched. The mod and
+  the headers of the new version are in its zip.
+- Where the folder cannot be written to, it offers the release's page instead.
+- A check sends nothing but the request itself: GitHub sees the computer's address
+  and the name `noexplorer`. Without a yes to the question, or "Check for
+  updates", none of the programs uses the network.
+- The programs are not signed. What protects an update is HTTPS and the checksum,
+  both GitHub's; they do not help if the GitHub account itself is taken over.
 
 ## Build everything
 
@@ -360,7 +390,9 @@ C:\Tools\noexplorer\traycore.exe --exit
 Then delete the folder. Nothing else is written anywhere: no registry
 entries, and the only settings files are `traypop.ini`, `taskpop.ini`,
 `notepop.ini` and `volpop.ini` next to the programs (each appears when its
-program first saves a setting).
+program first saves a setting). One exception: when the daily
+[look for updates](#updates) is on, the time of the last one is kept in
+`%LOCALAPPDATA%\noexplorer`; delete that too.
 
 ## Use
 
@@ -794,6 +826,7 @@ Shared by all parts:
 | [version.rc](common/version.rc) | Name, description and version in each program's Properties |
 | [version.h.in](common/version.h.in) | The version for the sources; CMake fills it in |
 | [poplist.h](common/poplist.h) | The common look of the two lists |
+| [third_party/ghupdate](third_party/ghupdate) | Finds, downloads and installs a release from GitHub (unmodified); compiled into notepop |
 
 # Tasks: taskpop
 
@@ -972,7 +1005,8 @@ Not checked, or missing:
 
 `notepop.exe` shows small notices at the left end of the taskbar: "something
 wants you". It replaces what the taskbar did with a blinking button, for the time the
-lists are closed. It only displays. The program that sends a notice decides
+lists are closed. It only displays (and looks for [new
+versions](#updates) of these programs). The program that sends a notice decides
 when to show it, when to take it away, and what happens when it is chosen.
 
 - A notice appears as a card (icon, title, text) on an orange-brown background
@@ -1015,6 +1049,7 @@ After the [build](#build-everything) `notepop.exe` is in `out`:
 ```
 notepop.exe [--log FILE] [--hotkey COMBO]
 notepop.exe --show TITLE [TEXT]   show a notice from the command line
+notepop.exe --update              look for a new version now
 notepop.exe --exit                close the running instance
 ```
 
@@ -1028,13 +1063,16 @@ corner=taskbar-left
 monitor=mouse
 [notices]
 ttl=30
+[update]
+check=yes
 ```
 
 `corner` is `taskbar-left`, or `bottom-left`, `bottom-right`, `top-left` or
 `top-right` for a corner of the screen next to the taskbar. `monitor` is
 `mouse` or `primary`. The place is read again whenever the strip changes.
 `ttl` is how many seconds a notice stays, 0 for no limit; it is read again for
-each notice. Live items have no limit.
+each notice. Live items have no limit. `check` is the daily look for
+[new versions](#updates), `yes` or `no`; while it is not there, notepop asks.
 
 ## Sending a notice from another program
 
@@ -1368,4 +1406,5 @@ Not checked:
 
 # License
 
-[MIT](LICENSE).
+[MIT](LICENSE). ghupdate is under the MIT license too
+([its text](third_party/ghupdate/LICENSE)).

@@ -33,6 +33,8 @@ jobs:
                     traypop/traycore.h, notepop/notepop.h, `
                     filedlg/file-dialog-fixed-view.wh.cpp, `
                     README.md, LICENSE $dir
+          New-Item -ItemType Directory -Force "$dir/licenses" | Out-Null
+          Copy-Item third_party/ghupdate/LICENSE "$dir/licenses/ghupdate.txt"
           Compress-Archive -Path "$dir/*" -DestinationPath noexplorer-windows-x64.zip -Force
 
       - name: Upload Windows x64 artifact
