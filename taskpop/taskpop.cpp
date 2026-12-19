@@ -28,6 +28,13 @@
 //                                  drawn darker, and Up / Down, Home / End and
 //                                  PgUp / PgDn go from one found row to another.
 //                                  Backspace takes a letter back (poplist.h)
+//     Left / Right                 with more than one monitor: only the windows on
+//                                  the left or the right one; the opposite key goes
+//                                  back to all. Typing looks on this monitor first,
+//                                  then on all. The small boxes at the end of a row
+//                                  show on which monitor the window is
+//     Ctrl+Enter                   switch to the window and bring it to the monitor
+//                                  the list is on
 //     Enter or Space               switch to the window (restores it if minimized);
 //                                  Space in the middle of a typed text is a space
 //     Delete                       close the window; the list stays open
@@ -42,7 +49,8 @@
 //   The title line drags the list; it opens in the middle again the next time. A
 //   right-click on it opens a menu: key hints on or off, exit.
 //   Under the list a line names these keys; [list] hints=0 in taskpop.ini
-//   hides it.
+//   hides it. [list] monitor=active opens the list with only the windows on the
+//   monitor it opens on, instead of all.
 //
 // Windows that want attention
 //   A window that flashes (what made its taskbar button blink) is remembered
@@ -110,6 +118,7 @@ struct Row { // one open window
     std::wstring exe;   // file name part of path
     HICON icon = nullptr;
     bool ownIcon = false; // loaded from the program file: ours to destroy
+    HMONITOR mon = nullptr;
     bool minimized = false;
     bool attention = false; // it flashed and has not been activated since
     UINT progressState = 0; // TRAYCORE_PROGRESS_*, 0 = no progress shown
@@ -140,6 +149,10 @@ static bool g_shown;
 static bool g_moved;          // the user dragged the open list: it stays there until it closes
 static bool g_opening;        // taking the keyboard: losing it for a moment does not close the list
 static HWND g_prev;           // the window that had the keyboard when the list opened
+static std::vector<HMONITOR> g_monitors; // from left to right
+static HMONITOR g_listMon;    // the monitor the list is on
+static HMONITOR g_only;       // only windows on this monitor are listed, null: all
+static std::wstring g_clock;  // the date and time as last drawn
 static RECT g_area;           // work area of the monitor the list is on
 static UINT g_dpi = 96;
 static PopListFonts g_fonts;  // made for g_dpi
@@ -382,12 +395,40 @@ static void CheckAttention() {
     }
 }
 
+// The monitors from left to right (from top to bottom when one is above another).
+static std::vector<HMONITOR> Monitors() {
+    struct Found {
+        HMONITOR mon;
+        RECT rc;
+    };
+    std::vector<Found> found;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR mon, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+            ((std::vector<Found>*)lp)->push_back({mon, *rc});
+            return TRUE;
+        },
+        (LPARAM)&found);
+    std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) {
+        return a.rc.left != b.rc.left ? a.rc.left < b.rc.left : a.rc.top < b.rc.top;
+    });
+    std::vector<HMONITOR> monitors;
+    for (const Found& f : found) monitors.push_back(f.mon);
+    return monitors;
+}
+
 // Reads the open windows again. A window that was already listed keeps its
 // icon and program name; the selection stays on its window. Returns true when
 // anything the list shows has changed.
 static bool Refresh() {
     std::vector<HWND> found;
     EnumWindows(CollectProc, (LPARAM)&found);
+    g_monitors = Monitors();
+    if (std::find(g_monitors.begin(), g_monitors.end(), g_only) == g_monitors.end()) g_only = nullptr; // it was unplugged
+    if (g_only)
+        found.erase(std::remove_if(found.begin(), found.end(),
+                                   [](HWND h) { return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != g_only; }),
+                    found.end());
     ReadTaskExtras();
     const HWND selected = g_sel >= 0 && g_sel < (int)g_rows.size() ? g_rows[g_sel].hwnd : nullptr;
 
@@ -398,6 +439,7 @@ static bool Refresh() {
         Row row;
         row.hwnd = found[i];
         row.title = WindowTitle(found[i]);
+        row.mon = MonitorFromWindow(found[i], MONITOR_DEFAULTTONEAREST); // minimized: where it was before
         row.minimized = IsIconic(found[i]) != FALSE;
         row.attention = FindAttention(found[i]) != nullptr;
         if (const TrayCoreTask* extras = TaskExtras(found[i])) {
@@ -406,7 +448,7 @@ static bool Refresh() {
             row.overlay = (HICON)(LONG_PTR)(LONG)extras->overlay;
         }
         if (i >= g_rows.size() || g_rows[i].hwnd != row.hwnd || g_rows[i].title != row.title ||
-            g_rows[i].minimized != row.minimized || g_rows[i].attention != row.attention ||
+            g_rows[i].mon != row.mon || g_rows[i].minimized != row.minimized || g_rows[i].attention != row.attention ||
             g_rows[i].progressState != row.progressState || g_rows[i].progressValue != row.progressValue ||
             g_rows[i].overlay != row.overlay)
             changed = true;
@@ -439,6 +481,14 @@ static bool Refresh() {
 // Layout
 // ---------------------------------------------------------------------------
 
+// The little boxes at the end of a row, one for each monitor. None with one monitor.
+static int BoxWidth() { return Scale(9); }
+static int BoxGap() { return Scale(3); }
+static int MonitorMarkWidth() {
+    const int count = (int)g_monitors.size();
+    return count > 1 ? count * BoxWidth() + (count - 1) * BoxGap() : 0;
+}
+
 static void MeasureColumns(int width) {
     PopListEnsureFonts(&g_fonts, g_dpi);
     HDC dc = GetDC(g_wnd);
@@ -449,7 +499,8 @@ static void MeasureColumns(int width) {
     ReleaseDC(g_wnd, dc);
     g_exeWidth = std::min(exe + Scale(2), width / 4);
     // The title has the rest; a longer one is cut with "...".
-    g_titleWidth = std::max(1, width - 2 * Margin() - IconLeft() - IconSize() - 2 * Scale(8) - Scale(14) - g_exeWidth);
+    g_titleWidth = std::max(1, width - 2 * Margin() - IconLeft() - IconSize() - 2 * Scale(8) - Scale(14) - g_exeWidth -
+                                   (MonitorMarkWidth() ? MonitorMarkWidth() + Scale(14) : 0));
 }
 
 static int g_hintsTop; // y of the line of key hints
@@ -554,6 +605,19 @@ static void HideList(bool giveBack) {
     Log(L"closed, keyboard %s", giveBack ? L"given back" : L"left where it is");
 }
 
+// Where the list starts. The first row is normally the window in use; the one used
+// before it is where a switch most often goes. A window that wants attention comes
+// before that.
+static void SelectDefault() {
+    g_sel = g_rows.size() > 1 && g_rows[0].hwnd == g_prev ? 1 : 0;
+    for (size_t i = 0; i < g_rows.size(); ++i) {
+        if (!g_rows[i].attention) continue;
+        g_sel = (int)i;
+        break;
+    }
+    g_top = 0;
+}
+
 static void ShowList() {
     if (g_shown) {
         TakeKeyboard();
@@ -581,21 +645,26 @@ static void ShowList() {
     }
     MONITORINFO mi = {sizeof(mi)};
     if (GetMonitorInfoW(mon, &mi)) g_area = mi.rcWork;
+    g_listMon = mon;
     UINT dpiX = 96, dpiY = 96;
     if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) g_dpi = dpiX;
 
     FreeRows();
     g_find.clear();
-    Refresh();
-    // The first row is normally the window in use. Start on the one used before
-    // it, which is where a switch most often goes.
-    g_sel = g_rows.size() > 1 && g_rows[0].hwnd == g_prev ? 1 : 0;
-    for (size_t i = 0; i < g_rows.size(); ++i) { // a window that wants attention comes before that
-        if (!g_rows[i].attention) continue;
-        g_sel = (int)i;
-        break;
+    wchar_t which[16];
+    GetPrivateProfileStringW(L"list", L"monitor", L"all", which, ARRAYSIZE(which), g_iniPath.c_str());
+    g_only = nullptr;
+    if (_wcsicmp(which, L"active") == 0) {
+        g_only = mon;
+        for (const Attention& a : g_attention) // it must not go unseen on another monitor
+            if (IsWindow(a.hwnd) && MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) != mon) g_only = nullptr;
     }
-    g_top = 0;
+    Refresh();
+    if (g_only && g_rows.empty()) { // nothing here: an empty list is of no use
+        g_only = nullptr;
+        Refresh();
+    }
+    SelectDefault();
 
     g_moved = false;
     g_shown = true;
@@ -610,8 +679,8 @@ static void ShowList() {
     }
     SetFocus(g_wnd);
     SetTimer(g_wnd, kTimerRefresh, 400, nullptr);
-    Log(L"opened with %u windows, row %d selected, on monitor %ld,%ld-%ld,%ld, dpi %u, previous window %p",
-        (UINT)g_rows.size(), g_sel, g_area.left, g_area.top, g_area.right, g_area.bottom, g_dpi, g_prev);
+    Log(L"opened with %u windows%s, row %d selected, on monitor %ld,%ld-%ld,%ld, dpi %u, previous window %p",
+        (UINT)g_rows.size(), g_only ? L" of this monitor" : L"", g_sel, g_area.left, g_area.top, g_area.right, g_area.bottom, g_dpi, g_prev);
     for (size_t i = 0; i < g_rows.size(); ++i)
         Log(L"  row %u %p pid %lu %s%s%s%s%s \"%s\"", (UINT)i, g_rows[i].hwnd, g_rows[i].pid, g_rows[i].path.c_str(),
             g_rows[i].minimized ? L" (minimized)" : L"", g_rows[i].attention ? L" (attention)" : L"",
@@ -620,11 +689,39 @@ static void ShowList() {
     LogSelection();
 }
 
-static void SwitchTo(int index) {
+// Moves a window to the monitor the list is on: the same place and size there, in
+// proportion, and maximized or minimized-from-maximized as it was. Everything is
+// only posted, so a program that hangs cannot hold up the list.
+static void BringHere(HWND target) {
+    const HMONITOR from = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO a = {sizeof(a)}, b = {sizeof(b)};
+    WINDOWPLACEMENT wp = {sizeof(wp)};
+    if (from == g_listMon || !GetMonitorInfoW(from, &a) || !GetMonitorInfoW(g_listMon, &b) || !GetWindowPlacement(target, &wp)) return;
+    const bool maximized = IsZoomed(target) || (IsIconic(target) && (wp.flags & WPF_RESTORETOMAXIMIZED));
+    const int fromW = std::max<int>(1, a.rcWork.right - a.rcWork.left), fromH = std::max<int>(1, a.rcWork.bottom - a.rcWork.top);
+    const int toW = b.rcWork.right - b.rcWork.left, toH = b.rcWork.bottom - b.rcWork.top;
+    RECT& rc = wp.rcNormalPosition;
+    const int width = std::min(MulDiv(rc.right - rc.left, toW, fromW), toW), height = std::min(MulDiv(rc.bottom - rc.top, toH, fromH), toH);
+    // A maximized window can have its ordinary place on another monitor than the one it is
+    // on: keep the result inside.
+    const int x = std::min(std::max(MulDiv(rc.left - a.rcWork.left, toW, fromW), 0), toW - width);
+    const int y = std::min(std::max(MulDiv(rc.top - a.rcWork.top, toH, fromH), 0), toH - height);
+    rc = {b.rcWork.left + x, b.rcWork.top + y, b.rcWork.left + x + width, b.rcWork.top + y + height};
+    wp.showCmd = SW_SHOWNOACTIVATE;
+    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    const BOOL moved = SetWindowPlacement(target, &wp);
+    if (moved && maximized) ShowWindowAsync(target, SW_MAXIMIZE);
+    Log(L"bring %p to this monitor%s%s", target, maximized ? L", maximized" : L"",
+        moved ? L"" : L" - refused (the program probably runs as administrator)");
+    if (!moved) MessageBeep(MB_ICONWARNING);
+}
+
+static void SwitchTo(int index, bool bringHere = false) {
     if (index < 0 || index >= (int)g_rows.size()) return;
     const HWND target = g_rows[index].hwnd; // the rows are freed as soon as the list loses the keyboard
     Log(L"switch to %p \"%s\"", target, g_rows[index].title.c_str());
-    if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+    if (bringHere && MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) != g_listMon) BringHere(target);
+    else if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
     const BOOL ok = SetForegroundWindow(target);
     if (!ok) Log(L"the window did not take the keyboard");
     HideList(false);
@@ -717,12 +814,44 @@ static bool SelectFound() {
     return true;
 }
 
+// Left and Right: the monitors from left to right, with "all" in the middle. So with
+// two of them Left shows the left one, Right the right one, and the opposite key all.
+static void StepMonitor(int dir) {
+    if (g_kill.active() || g_monitors.size() < 2) return;
+    std::vector<HMONITOR> steps = g_monitors;
+    steps.insert(steps.begin() + steps.size() / 2, nullptr);
+    const auto at = std::find(steps.begin(), steps.end(), g_only);
+    const int next = (int)(at - steps.begin()) + dir;
+    if (at == steps.end() || next < 0 || next >= (int)steps.size()) return;
+    const HWND selected = g_sel < (int)g_rows.size() ? g_rows[g_sel].hwnd : nullptr;
+    g_only = steps[next];
+    Refresh();
+    const bool kept = std::any_of(g_rows.begin(), g_rows.end(), [&](const Row& r) { return r.hwnd == selected; });
+    if (!kept) SelectDefault();
+    if (!kept && g_find.active()) SelectFound();
+    Log(L"list: %s, %u windows", g_only ? L"one monitor" : L"all monitors", (UINT)g_rows.size());
+    Layout();
+    LogSelection();
+}
+
 // A typed character: find a window. One that would leave no row is not taken.
 static void OnChar(wchar_t ch, LPARAM lp) {
     if (!g_shown || g_kill.active()) return;
     PopListFind before = g_find;
     if (!PopListTyped(&g_find, ch, lp)) return;
-    if (!SelectFound()) {
+    bool found = SelectFound();
+    if (!found && g_only) { // not on this monitor: look on all
+        const HMONITOR only = g_only;
+        g_only = nullptr;
+        Refresh();
+        found = SelectFound();
+        if (!found) {
+            g_only = only;
+            Refresh();
+        }
+        Layout();
+    }
+    if (!found) {
         Log(L"find: nothing has \"%s\"", g_find.readings[0].text.c_str());
         g_find = std::move(before);
         return;
@@ -786,6 +915,8 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
         if (!TrayList()) MoveSelection(shift ? -1 : 1, true);
         else if (!repeat) SwitchToTrayList();
         break;
+    case VK_LEFT: if (!repeat) StepMonitor(-1); break;
+    case VK_RIGHT: if (!repeat) StepMonitor(1); break;
     case VK_PRIOR: MoveSelection(-std::max(1, g_visible - 1), false); break;
     case VK_NEXT: MoveSelection(std::max(1, g_visible - 1), false); break;
     case VK_HOME: MoveSelection(-(int)g_rows.size(), false); break;
@@ -794,7 +925,7 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
         if (g_find.active()) break; // part of the typed text (OnChar)
         SwitchTo(g_sel);
         break;
-    case VK_RETURN: SwitchTo(g_sel); break;
+    case VK_RETURN: SwitchTo(g_sel, GetKeyState(VK_CONTROL) < 0); break;
     case VK_BACK:
         PopListBackspace(&g_find);
         InvalidateRect(g_wnd, nullptr, FALSE);
@@ -898,6 +1029,17 @@ static void ApplyHotkey(std::wstring text) {
 // Window
 // ---------------------------------------------------------------------------
 
+// What the title line says after the name.
+static std::wstring ListName() {
+    if (!g_only) return L"windows";
+    const size_t at = std::find(g_monitors.begin(), g_monitors.end(), g_only) - g_monitors.begin();
+    MONITORINFO a = {sizeof(a)}, b = {sizeof(b)};
+    if (g_monitors.size() == 2 && GetMonitorInfoW(g_monitors[0], &a) && GetMonitorInfoW(g_monitors[1], &b) &&
+        a.rcMonitor.right <= b.rcMonitor.left)
+        return at ? L"windows on the right monitor" : L"windows on the left monitor";
+    return L"windows on monitor " + std::to_wstring(at + 1);
+}
+
 static void Paint(HWND hwnd) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -913,13 +1055,14 @@ static void Paint(HWND hwnd) {
     HBRUSH accent = CreateSolidBrush(RGB(96, 165, 250));
     HBRUSH attention = CreateSolidBrush(RGB(240, 150, 40));
     HBRUSH track = CreateSolidBrush(RGB(74, 74, 74));
+    HBRUSH full = CreateSolidBrush(RGB(170, 170, 170));
     FillRect(mem, &rc, back);
     FrameRect(mem, &rc, border);
 
     PopListEnsureFonts(&g_fonts, g_dpi);
     HGDIOBJ oldFont = SelectObject(mem, g_fonts.rows);
     SetBkMode(mem, TRANSPARENT);
-    PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"taskpop", L"windows");
+    PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"taskpop", ListName().c_str(), g_clock = PopListClock());
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const int size = IconSize();
     for (int i = g_top; i < (int)g_rows.size() && i < g_top + g_visible; ++i) {
@@ -983,6 +1126,16 @@ static void Paint(HWND hwnd) {
             SetTextColor(mem, dark ? RGB(80, 80, 80) : RGB(150, 150, 150));
             PopListDrawCell(mem, g_fonts, g_find, row.exe, text);
         }
+        if (const int markWidth = MonitorMarkWidth()) { // which monitor it is on: the full box
+            const int height = Scale(7), top = (r.top + r.bottom - height) / 2;
+            int x = r.right - Scale(8) - markWidth;
+            for (HMONITOR mon : g_monitors) {
+                const RECT box = {x, top, x + BoxWidth(), top + height};
+                if (mon == row.mon) FillRect(mem, &box, full);
+                else FrameRect(mem, &box, border);
+                x += BoxWidth() + BoxGap();
+            }
+        }
     }
     if (g_rows.empty()) {
         RECT text = {Margin(), ListTop(), rc.right - Margin(), ListTop() + RowHeight()};
@@ -991,10 +1144,15 @@ static void Paint(HWND hwnd) {
     }
     if (g_hints || g_kill.active()) {
         const bool typed = g_find.active();
-        std::vector<PopListHint> hints = {{L"\u2191\u2193", typed ? L"next found" : L"select"}, {L"Enter", L"switch"}, {L"Del", L"close window"}};
+        std::vector<PopListHint> hints = {{L"\u2191\u2193", typed ? L"next found" : L"select"}, {L"Enter", L"switch"}};
+        if (g_monitors.size() > 1) {
+            hints.push_back({L"Ctrl+Enter", L"bring here"});
+            hints.push_back({L"\u2190\u2192", L"monitor"});
+        }
+        hints.push_back({L"Del", L"close window"});
         hints.push_back({L"Shift+Del", L"kill"});
         if (!typed) hints.push_back({L"a-z", L"find"});
-        if (!typed && TrayList()) hints.push_back({L"Tab", L"tray icons"});
+        if (!typed && TrayList()) hints.push_back({L"Tab", L"tray"});
         hints.push_back({L"Esc", typed ? L"clear" : L"close"});
         const bool valid = g_sel >= 0 && g_sel < (int)g_rows.size();
         PopListDrawHints(mem, g_fonts, {1, g_hintsTop, rc.right - 1, rc.bottom - 1}, std::move(hints),
@@ -1009,6 +1167,7 @@ static void Paint(HWND hwnd) {
     DeleteObject(accent);
     DeleteObject(attention);
     DeleteObject(track);
+    DeleteObject(full);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -1070,7 +1229,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == WA_INACTIVE && g_shown && !g_opening) HideList(false);
         return 0;
     case WM_TIMER:
-        if (wp == kTimerRefresh && g_shown && Refresh()) Layout();
+        if (wp == kTimerRefresh && g_shown) {
+            if (Refresh()) Layout();
+            else if (PopListClock() != g_clock) InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (wp == kTimerAttention) CheckAttention();
         return 0;
     case WM_KEYDOWN:

@@ -30,12 +30,12 @@ The hotkeys, as they come:
 | Win+Shift+Q | `taskpop.exe` | Opens the list of open windows |
 | Win+Shift+G | `notepop.exe` | Chooses the newest notice |
 | Win+F10 | `volpop.exe` | Opens the sound devices and microphones |
+| Win+Shift+F10 | `volpop.exe` | Switches to the next sound output |
 | Win+F9, Win+F11, Win+F12 | `volpop.exe` | Sound: mute, down, up; with Shift the microphone |
 
 Each can be changed with the program's `--hotkey` option. Tab in either list
-switches to the other one. All five programs go into one folder; only
-`traycore.exe` starts at logon, the others are started by hand (see
-[Install](#install)).
+switches to the other one. All five programs go into one folder and start at
+logon through scheduled tasks (see [Install](#install)).
 
 ## Download
 
@@ -251,21 +251,23 @@ rights are needed.
    Start-ScheduledTask -TaskName 'TrayCore'
    ```
 
-4. Start the list. It is **not** started at logon; start it by hand, or add
-   your own shortcut:
+4. Start the list (for starting it at logon see [below](#start-at-logon)):
 
    ```powershell
    C:\Tools\noexplorer\traypop.exe
    ```
 
    Nothing appears: the list stays hidden until the hotkey (Win+Shift+B).
+   `traypop` also looks after `traycore`: when that is gone without having been
+   closed with `--exit`, or was never started, `traypop` starts it from its own
+   folder after about five seconds, at most once a minute.
 
 After a rebuild, repeat step 1 and start both programs again (steps 3 and 4).
 
 ### The other programs
 
 `taskpop.exe`, `notepop.exe` and `volpop.exe` go into the same folder, with
-`notepop.h` for other tools that want to send notices. None is started at logon. Close
+`notepop.h` for other tools that want to send notices. Close
 running copies first, then copy and start them; notepop first, so that it is
 there when the others have something to say:
 
@@ -284,6 +286,26 @@ Copy-Item .\taskpop\taskpop.exe, .\notepop\notepop.exe, .\notepop\notepop.h, .\v
 Nothing appears except volpop's microphone icon in the tray: the window list
 waits for its hotkey (Win+Shift+Q), and notepop is hidden while there are no
 notices.
+
+### Start at logon
+
+Once, after the programs are in their folder. Each gets a scheduled task of its
+own, like `traycore` above, so that it can also be started with
+`Start-ScheduledTask`:
+
+```powershell
+$dir = 'C:\Tools\noexplorer'
+$me = "$env:USERDOMAIN\$env:USERNAME"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
+$principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -MultipleInstances IgnoreNew
+foreach ($name in 'NotePop', 'TaskPop', 'TrayPop', 'VolPop') {
+    $action = New-ScheduledTaskAction -Execute "$dir\$($name.ToLower()).exe" -WorkingDirectory $dir
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings
+}
+```
 
 ### Check
 
@@ -318,7 +340,7 @@ C:\Tools\noexplorer\traycore.exe --exit
 ```
 
 ```powershell
-Unregister-ScheduledTask -TaskName 'TrayCore' -Confirm:$false
+'TrayCore', 'NotePop', 'TaskPop', 'TrayPop', 'VolPop' | ForEach-Object { Unregister-ScheduledTask -TaskName $_ -Confirm:$false }
 ```
 
 Then delete the folder. Nothing else is written anywhere: no registry
@@ -393,7 +415,8 @@ window that is gone. So `traycore` does nothing about Explorer's dead icons.
 
 Both lists are 960 pixels wide at 100 % scaling (less on a narrow monitor) and
 use a fixed-width font: Cascadia Mono, or Consolas where that is missing. The
-line at the top names the tool. The mouse drags the list by it; the list stays
+line at the top names the tool and shows the date and time, since the taskbar's
+clock is gone with the taskbar. The mouse drags the list by it; the list stays
 there until it closes and opens in the middle again the next time. A
 right-click on it opens the tool's menu (`taskpop`: key hints on or off, Exit).
 
@@ -797,15 +820,24 @@ cmd /c ".\taskpop\build.bat"
 
 This makes `taskpop.exe` in the `taskpop` folder. It can be run from there, or
 copied to the folder with the other programs (see [Install](#install)). It is
-one file; its settings (the hotkey, and `hints=0` under `[list]` to hide the
-key hints) are kept in `taskpop.ini` next to it.
+one file; its settings are kept in `taskpop.ini` next to it:
+
+```ini
+[keys]
+hotkey=Win+Shift+Q
+[list]
+monitor=all
+hints=1
+```
+
+`monitor=active` opens the list with only the windows of the monitor it is on,
+`hints=0` hides the key hints.
 
 ```powershell
 .\taskpop\taskpop.exe
 ```
 
-Nothing appears: it waits for the hotkey. It is not started at logon; start it
-by hand, or add your own shortcut. To end it:
+Nothing appears: it waits for the hotkey. To end it:
 
 ```powershell
 .\taskpop\taskpop.exe --exit
@@ -820,6 +852,8 @@ by hand, or add your own shortcut. To end it:
 | Home / End, PgUp / PgDn | First / last, one page |
 | Letters, digits | Find a window, see [Finding a row by typing](#finding-a-row-by-typing) |
 | Enter or Space | Switch to the window (restores it if it is minimized) |
+| Ctrl+Enter | Switch to the window and bring it to the monitor the list is on |
+| Left / Right | Only the windows of the left or the right monitor; the opposite key shows all again |
 | Delete | Close the window; the list stays open |
 | Shift+Delete | Kill the window's program, see [Killing a program](#killing-a-program) |
 | Tab | Close the list and open the tray list (`traypop`) in its place; without `traypop` running, select the next window (Shift+Tab the one before) |
@@ -830,6 +864,16 @@ A line under the list names these keys; `hints=0` under `[list]` in
 
 A click on a row switches to that window. A minimized window has a grey title.
 A blue mark shows the window that had the keyboard when the list opened.
+
+**Monitors.** With more than one monitor, small boxes at the end of each row
+show on which one the window is. Left and Right go through the monitors, with
+"all" in the middle; the title line says what is listed. A text that is typed
+is looked for on the chosen monitor first, then on all. With `monitor=active`
+the list opens with only the windows of its own monitor, so the hotkey and
+Enter go back to the previous window *there*; when a window on another monitor
+wants attention, or this one has no windows, it opens with all. A window
+brought over with Ctrl+Enter keeps its place and size in proportion, and stays
+maximized if it was.
 
 **Progress and overlay icons.** What a program puts on its taskbar button is
 shown in its row: a thin bar under the title with the percentage (green while
@@ -902,9 +946,8 @@ Not checked, or missing:
   normal program to an elevated one, so Delete will probably not close their
   windows.
 - Only windows on the current virtual desktop are listed.
-- Nothing more than switch and close yet: no typing to filter, no grouping by
-  program, no minimize or move, no starting of programs.
-- The program has no menu; it ends only with `--exit`.
+- No grouping by program, no minimize, no starting of programs.
+- Three or more monitors: written for, but tried with two only.
 
 # Notices: notepop
 
@@ -916,7 +959,9 @@ when to show it, when to take it away, and what happens when it is chosen.
 - A notice appears as a card (icon, title, text) on an orange-brown background
   for six seconds, then shrinks to its icon with an orange line under it.
   Nothing blinks.
-- A notice goes away by itself after 30 seconds (`ttl` in the ini). It goes
+- A notice goes away by itself after 30 seconds (`ttl` in the ini). The time
+  begins with your first key press or mouse move after the notice came, so one
+  that comes while you are away waits for you, as a card. It goes
   earlier when the sender takes it away, the sender ends, or it is dismissed
   with a right-click. The orange row in the sender's list stays until that list
   deals with it, so a missed notice can still be found there.
@@ -929,7 +974,11 @@ when to show it, when to take it away, and what happens when it is chosen.
   The strip's window is *owned* by that taskbar, so Windows keeps it in front,
   also when the Start menu lifts the taskbar above all ordinary windows. Being
   always-on-top alone is not enough: the taskbar covers such a window each time
-  it is used. A full screen window covers the strip, as it covers the taskbar.
+  it is used.
+- While a full screen window covers the taskbar, the strip is hidden, and the
+  time of the notices begins anew afterwards. notepop does this itself: Windows
+  takes the taskbar out of the always-on-top windows then, but not the strip,
+  and later puts the taskbar back in front of it.
 - A program can also keep **live items** in the strip: icons that are not
   notices and stay until the program takes them away. They have no orange
   line and sit at the outer end of the strip, so they do not move when
@@ -1015,7 +1064,8 @@ keys, and a separate microphone icon.
   active window: green, or red while muted. It never takes the keyboard, and
   clicks go through it.
 - The **panel** lists every output device and microphone, for use from the
-  keyboard. The ones in use have a blue mark.
+  keyboard. The ones in use have a blue mark. Below them are the programs that
+  use the sound, each with its own volume, as in Windows' volume mixer.
 - A **tray icon** shows the microphone, with a red line while it is muted.
   Click mutes it, right-click opens the panel, the wheel changes its level.
 - The **wheel over the taskbar** changes the volume, for the times the taskbar
@@ -1029,10 +1079,11 @@ keys, and a separate microphone icon.
 | Win+Shift+F11, Win+Shift+F12 | Microphone down, up |
 | The keyboard's volume keys | Sound, with volpop's bar in place of Windows' own |
 | Win+F10 | Open the panel, press again to close |
+| Win+Shift+F10 | Make the next output device the default, for everything including calls |
 
 | In the panel | What it does |
 |---|---|
-| Up, Down, Home, End | Choose a device |
+| Up, Down, Home, End | Choose a device or program |
 | Left, Right | Volume down, up |
 | PgDn, PgUp | Volume down, up by 10 |
 | M or Space | Mute, or switch on again |
@@ -1055,8 +1106,8 @@ volpop.exe --do NAME     do it in the running instance, for scripts
 volpop.exe --exit        close the running instance
 ```
 
-`NAME` is `mute`, `down`, `up`, `mic_mute`, `mic_down`, `mic_up` or `panel`,
-for example `volpop.exe --hotkey panel Ctrl+Alt+V`. The combination can also
+`NAME` is `mute`, `down`, `up`, `mic_mute`, `mic_down`, `mic_up`, `panel` or
+`next_output`, for example `volpop.exe --hotkey panel Ctrl+Alt+V`. The combination can also
 be `none`.
 
 `volpop.ini` next to the program, with the defaults. Apart from a change made

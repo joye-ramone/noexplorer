@@ -8,7 +8,8 @@
 //   traycore to pass mouse input on an icon to the program that owns it, which
 //   is what makes that program show its own menu or flyout.
 //   It can be closed and started again at any time without losing an icon.
-//   While traycore.exe is not running the list is empty and says so.
+//   While traycore.exe is not running the list is empty and says so. When it was
+//   not closed but is gone, or was never started, it is started again after a few seconds.
 //
 // Views
 //   list (default)  one row per icon: the icon, its title (the icon's
@@ -189,6 +190,7 @@ static HINSTANCE g_inst;
 static HWND g_bar, g_tooltip;
 static HANDLE g_coreMap;              // traycore's shared memory
 static const TrayCoreData* g_shared;  // ... mapped read-only; null until traycore has run once
+static std::wstring g_clock;          // the date and time as last drawn in the title line
 static HWND g_core;                   // traycore's command window, null while it is not running
 static LONG g_lastSeq = -1;           // sequence of the records g_icons was built from
 static UINT g_msgCoreChanged;         // traycore's "records changed" notice
@@ -936,6 +938,36 @@ static void ConnectCore() {
     } else if (g_shared->sequence != g_lastSeq) {
         SyncIcons();
     }
+}
+
+// Once a second: a traycore that is gone without having been closed, or that was
+// never started, is started again: without it no icon is recorded. One that was
+// closed with --exit left a zero behind and stays closed. It gets a few seconds to
+// come up by itself first (both may be starting at logon), and one that keeps
+// ending is not started more than once a minute.
+static void WatchCore() {
+    static int missing;
+    static ULONGLONG lastStart;
+    const bool closed = g_shared && g_shared->magic == TRAYCORE_MAGIC && !g_shared->coreWindow;
+    if (g_core || closed) {
+        missing = 0;
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (++missing < 5 || (lastStart && now - lastStart < 60000)) return;
+    lastStart = now;
+    wchar_t path[MAX_PATH] = L"";
+    const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    wchar_t* name = length && length < ARRAYSIZE(path) ? wcsrchr(path, L'\\') : nullptr;
+    if (!name || name + 1 + ARRAYSIZE(L"traycore.exe") > path + ARRAYSIZE(path)) return;
+    wcscpy_s(name + 1, path + ARRAYSIZE(path) - (name + 1), L"traycore.exe");
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    const BOOL ok = CreateProcessW(path, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    Log(L"traycore is gone: started %s: %s, error %lu", path, ok ? L"yes" : L"no", ok ? 0 : GetLastError());
+    if (!ok) return;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
 }
 
 // ---------------------------------------------------------------------------
@@ -2120,7 +2152,7 @@ static void Paint(HWND hwnd) {
         PopListEnsureFonts(&g_fonts, g_dpi);
         oldFont = SelectObject(mem, g_fonts.rows);
         SetBkMode(mem, TRANSPARENT);
-        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"tray icons");
+        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"tray icons", g_clock = PopListClock());
     }
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const int size = IconSize();
@@ -2483,7 +2515,9 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerCore) {
             ConnectCore();
+            WatchCore();
             CheckLive();
+            if (g_listView && IsWindowVisible(g_bar) && PopListClock() != g_clock) InvalidateRect(g_bar, nullptr, FALSE);
         } else if (wp == kTimerHover) {
             OnHoverTimer();
         } else if (wp == kTimerRegain) {

@@ -7,11 +7,13 @@
 // How it works
 //   Other programs send notices (notepop.h). A notice appears as a card (icon,
 //   title, text) on an orange-brown background for a few seconds and then
-//   shrinks to its icon. Nothing blinks: a new notice shows by its colour. The icon goes
-//   away after 30 seconds ([notices] ttl), or earlier when the program that sent
-//   the notice takes it away. All notices sit in
-//   one strip at the left end of the taskbar, on the monitor the mouse is on;
-//   the strip is hidden while there are none. It never takes the keyboard.
+//   shrinks to its icon. Nothing blinks: a new notice shows by its colour. The
+//   icon goes away after 30 seconds ([notices] ttl), or earlier when the program
+//   that sent the notice takes it away. This time begins with the first key press
+//   or mouse move after the notice came, so nothing comes and goes while the user
+//   is away. All notices sit in one strip at the left end of the taskbar, on the
+//   monitor the mouse is on; the strip is hidden while there are none. It never
+//   takes the keyboard.
 //
 //   The strip's window is owned by that monitor's taskbar. Windows then keeps it
 //   in front of the taskbar, also when the Start menu lifts the taskbar above
@@ -21,6 +23,11 @@
 //   are windows of their own that are made again when Explorer restarts; the
 //   notices stay with the hidden main window. Without a taskbar the strip is an
 //   ordinary always-on-top window.
+//
+//   While a full screen window covers the taskbar the strip is hidden, and the
+//   time of the notices begins anew when it is back. Windows does not do this by
+//   itself: it takes the taskbar out of the always-on-top windows but leaves
+//   the strip there, and afterwards puts the taskbar in front of the strip.
 //
 //   notepop does not know what a notice is about. Choosing a notice tells its
 //   sender, which then does the right thing (switches to the window, opens its
@@ -61,6 +68,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <share.h>
@@ -75,6 +83,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shcore.lib")
+#pragma comment(lib, "dwmapi.lib")
 // Message boxes and other Windows controls with the current look (Common Controls version 6).
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
                         "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -95,8 +104,12 @@ struct Item { // one notice
     HICON icon = nullptr;    // our own copy, or null for the default icon
     bool quiet = false;      // never a card
     bool live = false;       // not a notice: an icon that stays (NOTEPOP_LIVE)
-    ULONGLONG cardUntil = 0; // tick count until which it is a card
-    ULONGLONG expires = 0;   // tick count at which the notice goes away, 0 = never
+    int ttlSec = 0;          // how long it stays, 0 = for ever
+    bool waiting = true;     // its time has not begun: the user has done nothing since "since"
+    DWORD since = 0;         // GetTickCount(), like the time of the last input
+    bool cardOver = false;   // it has had its time as a card
+    ULONGLONG cardUntil = 0; // tick counts, once its time has begun
+    ULONGLONG expires = 0;
     bool card = false;       // how it was laid out
     RECT rc = {};            // its place in the strip
 };
@@ -118,6 +131,7 @@ static HFONT g_font;  // made for g_dpi
 static HFONT g_glyph; // the same, for the default icon; null when Windows' icon font is missing
 static HMONITOR g_monitor;  // the one the strip was placed on
 static bool g_followMouse;  // setting: the strip goes to the monitor the mouse is on
+static bool g_covered;      // a full screen window covers that monitor's taskbar: the strip is hidden
 static bool g_onTaskbar;    // setting: the strip lies on the taskbar
 static UINT g_msgChosen, g_msgTaskbarCreated;
 static UINT g_hotMods, g_hotVk;
@@ -150,8 +164,7 @@ static std::wstring BoundedString(const WCHAR* s, size_t cap) {
     return std::wstring(s, n);
 }
 
-static bool IsExpired(const Item& item) { return !item.live && item.expires && GetTickCount64() >= item.expires; }
-static bool IsCard(const Item& item) { return !item.quiet && !item.live && GetTickCount64() < item.cardUntil; }
+static bool IsCard(const Item& item) { return !item.quiet && !item.live && !item.cardOver; }
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -232,6 +245,43 @@ static HWND TaskbarOn(HMONITOR mon) {
         }
     }
     return onMonitor();
+}
+
+// Does a full screen window cover the taskbar of this monitor? Windows then takes
+// the taskbar out of the always-on-top windows. That alone could have another
+// reason, so there must be a window over the whole monitor too.
+static bool IsCovered(HMONITOR mon) {
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    auto fills = [&](HWND h) {
+        RECT rc, all;
+        if (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h, &rc)) return false;
+        if (!UnionRect(&all, &rc, &mi.rcMonitor) || !EqualRect(&all, &rc)) return false;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+        wchar_t cls[32] = L"";
+        GetClassNameW(h, cls, ARRAYSIZE(cls));
+        return wcscmp(cls, L"Progman") != 0 && wcscmp(cls, L"WorkerW") != 0; // the desktop
+    };
+    const HWND bar = TaskbarOn(mon);
+    if (!bar) {
+        const HWND fg = GetForegroundWindow();
+        return fg && fills(fg);
+    }
+    if (GetWindowLongPtrW(bar, GWL_EXSTYLE) & WS_EX_TOPMOST) return false;
+    for (HWND h = GetWindow(bar, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV)) // those in front of it
+        if (fills(h)) return true;
+    return false;
+}
+
+// Is the strip behind its taskbar?
+static bool IsBehindTaskbar() {
+    if (!g_onTaskbar || !g_strip) return false;
+    const HWND bar = TaskbarOn(g_monitor);
+    if (!bar) return false;
+    for (HWND h = GetWindow(g_strip, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
+        if (h == bar) return true;
+    return false;
 }
 
 // The strip for a taskbar (null: for none), made when there is none yet. What
@@ -329,7 +379,9 @@ static void Layout() {
         const int bar = mi.rcMonitor.bottom - mi.rcWork.bottom;
         py = mi.rcMonitor.bottom - height - (bar > 0 ? std::max((bar - height) / 2, 0) : Scale(3));
     }
-    SetWindowPos(g_strip, HWND_TOPMOST, px, py, x, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g_covered = IsCovered(mon);
+    if (g_covered) ShowWindow(g_strip, SW_HIDE);
+    SetWindowPos(g_strip, HWND_TOPMOST, px, py, x, height, SWP_NOACTIVATE | (g_covered ? 0 : SWP_SHOWWINDOW));
     InvalidateRect(g_strip, nullptr, FALSE);
 }
 
@@ -378,7 +430,6 @@ static void ShowNotice(const NotePopNotice& notice) {
         Item item;
         item.sender = sender;
         item.key = notice.key;
-        item.cardUntil = GetTickCount64() + kCardMs;
         g_items.push_back(item);
         index = (int)g_items.size() - 1;
     } else if (!lost) {
@@ -391,8 +442,9 @@ static void ShowNotice(const NotePopNotice& notice) {
     item.quiet = (notice.flags & NOTEPOP_QUIET) != 0;
     item.live = (notice.flags & NOTEPOP_LIVE) != 0;
     if (!item.live) { // showing a notice again starts its time again
-        const int ttl = (int)GetPrivateProfileIntW(L"notices", L"ttl", kDefaultTtlSec, g_iniPath.c_str());
-        item.expires = ttl > 0 ? GetTickCount64() + (ULONGLONG)ttl * 1000 : 0;
+        item.ttlSec = std::max((int)GetPrivateProfileIntW(L"notices", L"ttl", kDefaultTtlSec, g_iniPath.c_str()), 0);
+        item.waiting = true;
+        item.since = GetTickCount();
     }
     Log(L"show sender=%p key=%llX%s \"%s\" \"%s\"", sender, notice.key, item.live ? L" live" : item.quiet ? L" quiet" : L"",
         item.title.c_str(), item.text.c_str());
@@ -416,18 +468,47 @@ static void Choose(int index, int button) {
     }
 }
 
+// Can the user see the screen's windows? Not while the computer is locked.
+static bool IsUnlocked() {
+    const HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (desk) CloseDesktop(desk);
+    return desk != nullptr;
+}
+
+// The time of a notice. Returns false when it is over.
+static bool Age(Item* item, bool visible, DWORD lastInput) {
+    const ULONGLONG now = GetTickCount64();
+    if (!visible) { // begins anew when it can be seen again
+        item->waiting = true;
+        item->since = GetTickCount();
+    } else if (item->waiting) {
+        if ((LONG)(lastInput - item->since) <= 0) return true; // the user may be away
+        item->waiting = false;
+        item->cardUntil = now + kCardMs;
+        item->expires = now + (ULONGLONG)item->ttlSec * 1000;
+    } else {
+        if (now >= item->cardUntil) item->cardOver = true;
+        if (item->ttlSec && now >= item->expires) return false;
+    }
+    return true;
+}
+
 // A few times a second while there are notices: cards that have had their time
 // shrink to icons, notices that are too old or whose program is gone are dropped,
-// and the strip follows the mouse to another monitor and stays with its taskbar.
+// and the strip follows the mouse to another monitor, stays with its taskbar, and
+// makes room for a full screen window.
 static void Tick() {
     // Explorer may have ended or started: no strip, or one for another taskbar.
     bool changed = !IsWindow(g_strip) || WantedMonitor() != g_monitor ||
-                   (g_onTaskbar && StripFor(TaskbarOn(g_monitor)) != g_strip);
+                   (g_onTaskbar && StripFor(TaskbarOn(g_monitor)) != g_strip) || IsCovered(g_monitor) != g_covered;
+    const bool visible = !g_covered && IsUnlocked();
+    LASTINPUTINFO input = {sizeof(input)};
+    GetLastInputInfo(&input);
     for (int i = (int)g_items.size() - 1; i >= 0; --i) {
         if (g_items[i].sender && !IsWindow(g_items[i].sender)) {
             RemoveAt(i, L"sender gone");
             changed = true;
-        } else if (IsExpired(g_items[i])) { // the sender is not told: its own list still has the mark
+        } else if (!g_items[i].live && !Age(&g_items[i], visible, input.dwTime)) { // the sender is not told: its own list still has the mark
             RemoveAt(i, L"its time is over");
             changed = true;
         } else if (g_items[i].card != IsCard(g_items[i])) {
@@ -435,6 +516,8 @@ static void Tick() {
         }
     }
     if (changed) Layout();
+    else if (!g_covered && IsBehindTaskbar())
+        SetWindowPos(g_strip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 // ---------------------------------------------------------------------------

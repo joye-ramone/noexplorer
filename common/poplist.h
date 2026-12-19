@@ -261,8 +261,20 @@ static inline bool PopListDoKill(PopListKill* kill) {
 
 static inline int PopListTitleHeight(const PopListFonts& fonts) { return fonts.hintsHeight + MulDiv(7, (int)fonts.dpi, 96); }
 
-// "name": the program, "what": what it lists. In the middle of "rc", above a thin rule.
-static inline void PopListDrawTitle(HDC dc, const PopListFonts& fonts, const RECT& rc, const wchar_t* name, const wchar_t* what) {
+// The day, date and time, written as Windows' settings say: the taskbar's clock is
+// gone with the taskbar.
+static inline std::wstring PopListClock() {
+    wchar_t day[32] = L"", date[64] = L"", time[64] = L"";
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"ddd", day, ARRAYSIZE(day), nullptr);
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, date, ARRAYSIZE(date), nullptr);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, time, ARRAYSIZE(time));
+    return std::wstring(day) + L" " + date + L"  " + time;
+}
+
+// "name": the program, "what": what it lists. In the middle of "rc", above a thin
+// rule; "clock" (PopListClock) at the right end.
+static inline void PopListDrawTitle(HDC dc, const PopListFonts& fonts, const RECT& rc, const wchar_t* name, const wchar_t* what,
+                                    const std::wstring& clock) {
     HBRUSH back = CreateSolidBrush(RGB(42, 42, 42)), rule = CreateSolidBrush(RGB(84, 84, 84));
     FillRect(dc, &rc, back);
     const RECT line = {rc.left, rc.bottom - 1, rc.right, rc.bottom};
@@ -276,7 +288,11 @@ static inline void PopListDrawTitle(HDC dc, const PopListFonts& fonts, const REC
     SetTextColor(dc, RGB(206, 206, 206));
     TextOutW(dc, x, y, name, (int)wcslen(name));
     SetTextColor(dc, RGB(134, 134, 134));
+    const int nameEnd = x + nameWidth + gap + PopListTextWidth(dc, what, wcslen(what));
     TextOutW(dc, x + nameWidth + gap, y, what, (int)wcslen(what));
+    const int clockLeft = rc.right - MulDiv(12, (int)fonts.dpi, 96) - PopListTextWidth(dc, clock.c_str(), clock.size());
+    SetTextColor(dc, RGB(206, 206, 206));
+    if (clockLeft > nameEnd + gap) TextOutW(dc, clockLeft, y, clock.c_str(), (int)clock.size()); // else no room for it
     SelectObject(dc, old);
 }
 

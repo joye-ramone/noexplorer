@@ -7,7 +7,8 @@
 //   microphone. A small bar shows the result for a moment; it never takes the
 //   keyboard and clicks go through it. Another hotkey opens a panel with every
 //   output device and microphone, where the keyboard sets each one's volume
-//   and chooses the default.
+//   and chooses the default. Below them are the programs that use the sound, each
+//   with its own volume (a part of the device's, as in Windows' volume mixer).
 //
 //   A hotkey another program (or Windows itself: Win+F11) already has is caught
 //   with a keyboard hook instead. That works in every window except those of
@@ -25,7 +26,8 @@
 //     Win+Shift+F9, +F11, +F12            microphone: mute, down, up
 //     the keyboard's volume keys          sound
 //     Win+F10                             open or close the panel
-//   In the panel: Up/Down choose a device, Left/Right its volume, PgUp/PgDn in
+//     Win+Shift+F10                       make the next output device the default
+//   In the panel: Up/Down choose a row, Left/Right its volume, PgUp/PgDn in
 //   steps of ten, M mutes, Enter makes it the default, Esc closes.
 //
 // Usage
@@ -33,8 +35,8 @@
 //   volpop.exe --do NAME     do it in the running instance (for scripts)
 //   volpop.exe --exit        close the running instance
 //
-//   NAME is mute, down, up, mic_mute, mic_down, mic_up or panel. --hotkey sets
-//   that one's hotkey and remembers it in volpop.ini, for example
+//   NAME is mute, down, up, mic_mute, mic_down, mic_up, panel or next_output.
+//   --hotkey sets that one's hotkey and remembers it in volpop.ini, for example
 //   "Ctrl+Alt+V", "Win+F8" or "none". It also works while the program is
 //   running: the running one switches over.
 //
@@ -57,6 +59,7 @@
 #include <initguid.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h> // after mmdeviceapi.h, which it needs
@@ -67,6 +70,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -76,6 +80,7 @@
 #pragma comment(lib, "shcore.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "version.lib")
 // Message boxes and other Windows controls with the current look (Common Controls version 6).
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
                         "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -84,7 +89,7 @@ static const wchar_t kWindowClass[] = L"VolPopWindow"; // the panel; also the pr
 static const wchar_t kBarClass[] = L"VolPopBar";
 static const wchar_t kOverflowClass[] = L"TopLevelWindowForOverflowXamlIsland"; // Windows 11's flyout of hidden tray icons
 
-enum Action { kMute, kDown, kUp, kMicMute, kMicDown, kMicUp, kPanel, kActionCount };
+enum Action { kMute, kDown, kUp, kMicMute, kMicDown, kMicUp, kPanel, kNextOutput, kActionCount };
 struct ActionInfo {
     const wchar_t* name; // in the ini file and on the command line
     const wchar_t* hotkey;
@@ -93,11 +98,11 @@ struct ActionInfo {
 static const ActionInfo kActions[kActionCount] = {
     {L"mute", L"Win+F9", false},           {L"down", L"Win+F11", true},           {L"up", L"Win+F12", true},
     {L"mic_mute", L"Win+Shift+F9", false}, {L"mic_down", L"Win+Shift+F11", true}, {L"mic_up", L"Win+Shift+F12", true},
-    {L"panel", L"Win+F10", false},
+    {L"panel", L"Win+F10", false},         {L"next_output", L"Win+Shift+F10", false},
 };
 enum { kHotkeyCount = kActionCount + 3 }; // and the keyboard's three volume keys
 
-enum { kTimerBar = 1, kTimerDevices = 2 };
+enum { kTimerBar = 1, kTimerDevices = 2, kTimerPrograms = 3 };
 enum : UINT {
     kMsgVolume = WM_APP + 1, // a device's volume changed
     kMsgDevices,             // devices came, went, or another one is the default
@@ -108,17 +113,19 @@ enum : UINT {
 };
 enum { kTrayIconId = 1 };
 
-struct Device {
+struct Device { // or a program that uses the sound
     std::wstring id, name, detail; // "Headphones", "KT USB Audio"
     bool mic = false;
     bool isDefault = false;
     IAudioEndpointVolume* volume = nullptr;
+    bool program = false; // then "sessions" in place of "volume"
+    std::vector<ISimpleAudioVolume*> sessions; // a program can have several; they are set together
     int percent = 0;
     bool muted = false;
 };
 
 static HWND g_wnd, g_barWnd;
-static std::vector<Device> g_devices; // outputs first, then microphones
+static std::vector<Device> g_devices; // outputs first, then microphones; while the panel is open also programs
 static IMMDeviceEnumerator* g_enumerator;
 static UINT g_msgTaskbarCreated;
 static int g_step = 2, g_barMs = 1200;
@@ -224,18 +231,26 @@ static std::wstring DeviceText(IPropertyStore* store, const PROPERTYKEY& key) {
 static bool ReadVolume(Device* d) {
     float level = 0;
     BOOL muted = FALSE;
-    if (!d->volume || FAILED(d->volume->GetMasterVolumeLevelScalar(&level)) || FAILED(d->volume->GetMute(&muted)))
+    if (d->program) {
+        if (d->sessions.empty() || FAILED(d->sessions[0]->GetMasterVolume(&level)) || FAILED(d->sessions[0]->GetMute(&muted)))
+            return false;
+    } else if (!d->volume || FAILED(d->volume->GetMasterVolumeLevelScalar(&level)) || FAILED(d->volume->GetMute(&muted))) {
         return false;
+    }
     d->percent = std::min(std::max((int)(level * 100 + 0.5f), 0), 100);
     d->muted = muted != FALSE;
     return true;
 }
 
+static void FreeDevice(Device* d) {
+    if (d->volume) d->volume->UnregisterControlChangeNotify(&g_volumeListener);
+    Release(&d->volume);
+    for (ISimpleAudioVolume*& session : d->sessions) Release(&session);
+    d->sessions.clear();
+}
+
 static void FreeDevices() {
-    for (Device& d : g_devices) {
-        if (d.volume) d.volume->UnregisterControlChangeNotify(&g_volumeListener);
-        Release(&d.volume);
-    }
+    for (Device& d : g_devices) FreeDevice(&d);
     g_devices.clear();
 }
 
@@ -278,6 +293,128 @@ static void LoadDevices() {
     }
 }
 
+// What a program calls itself ("Google Chrome"), or its file name.
+static std::wstring ProgramName(const std::wstring& path, const std::wstring& file) {
+    static std::map<std::wstring, std::wstring> known;
+    const auto found = known.find(path);
+    if (found != known.end()) return found->second;
+    std::wstring name;
+    DWORD unused = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
+    std::vector<BYTE> info(size);
+    if (size && GetFileVersionInfoW(path.c_str(), 0, size, info.data())) {
+        struct {
+            WORD language, codepage;
+        }* languages = nullptr;
+        UINT bytes = 0;
+        if (VerQueryValueW(info.data(), L"\\VarFileInfo\\Translation", (void**)&languages, &bytes) && bytes >= sizeof(*languages)) {
+            wchar_t query[64];
+            swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\FileDescription", languages->language, languages->codepage);
+            wchar_t* text = nullptr;
+            UINT length = 0;
+            if (VerQueryValueW(info.data(), query, (void**)&text, &length) && text && length) name.assign(text, wcsnlen(text, length));
+        }
+    }
+    while (!name.empty() && name.back() == L' ') name.pop_back();
+    if (name.empty()) name = file;
+    known[path] = name;
+    return name;
+}
+
+// The programs that use an output device now or did a while ago, by name: what
+// Windows' volume mixer lists. All sessions of one program make one row.
+static std::vector<Device> FindPrograms() {
+    std::vector<Device> programs;
+    for (const Device& output : g_devices) {
+        if (output.mic || output.program) continue;
+        IMMDevice* device = nullptr;
+        IAudioSessionManager2* manager = nullptr;
+        IAudioSessionEnumerator* all = nullptr;
+        int count = 0;
+        if (SUCCEEDED(g_enumerator->GetDevice(output.id.c_str(), &device)) &&
+            SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&manager)) &&
+            SUCCEEDED(manager->GetSessionEnumerator(&all)))
+            all->GetCount(&count);
+        for (int i = 0; i < count; ++i) {
+            IAudioSessionControl* control = nullptr;
+            IAudioSessionControl2* more = nullptr;
+            ISimpleAudioVolume* volume = nullptr;
+            AudioSessionState state = AudioSessionStateExpired;
+            if (SUCCEEDED(all->GetSession(i, &control)) && SUCCEEDED(control->GetState(&state)) && state != AudioSessionStateExpired &&
+                SUCCEEDED(control->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&more)) &&
+                SUCCEEDED(control->QueryInterface(__uuidof(ISimpleAudioVolume), (void**)&volume))) {
+                Device p;
+                p.program = true;
+                DWORD pid = 0;
+                more->GetProcessId(&pid);
+                if (more->IsSystemSoundsSession() == S_OK) {
+                    p.id = L"program:system sounds";
+                    p.name = L"System sounds";
+                } else if (HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+                    wchar_t path[MAX_PATH * 2];
+                    DWORD length = ARRAYSIZE(path);
+                    if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+                        const wchar_t* slash = wcsrchr(path, L'\\');
+                        p.detail = slash ? slash + 1 : path;
+                        p.id = std::wstring(L"program:") + path;
+                        p.name = ProgramName(path, p.detail);
+                        if (p.name == p.detail) p.detail.clear();
+                    }
+                    CloseHandle(process);
+                }
+                if (!p.id.empty()) { // else it has ended, or runs as another user
+                    auto row = std::find_if(programs.begin(), programs.end(), [&](const Device& d) { return d.id == p.id; });
+                    if (row == programs.end()) row = programs.insert(programs.end(), p);
+                    row->sessions.push_back(volume);
+                    volume = nullptr; // the row has it now
+                }
+            }
+            Release(&volume);
+            Release(&more);
+            Release(&control);
+        }
+        Release(&all);
+        Release(&manager);
+        Release(&device);
+    }
+    for (size_t i = programs.size(); i-- > 0;) {
+        if (ReadVolume(&programs[i])) continue;
+        FreeDevice(&programs[i]);
+        programs.erase(programs.begin() + i);
+    }
+    std::sort(programs.begin(), programs.end(), [](const Device& a, const Device& b) {
+        const int order = _wcsicmp(a.name.c_str(), b.name.c_str());
+        return order ? order < 0 : a.id < b.id;
+    });
+    return programs;
+}
+
+// Puts the programs of this moment after the devices, at most "room" of them.
+// Returns true when they are not the same ones as before.
+static bool LoadPrograms(size_t room) {
+    std::vector<Device> now;
+    if (room) now = FindPrograms();
+    for (; now.size() > room; now.pop_back()) {
+        Log(L"no room in the panel for \"%s\"", now.back().name.c_str());
+        FreeDevice(&now.back());
+    }
+    std::vector<std::wstring> before, after;
+    for (size_t i = 0; i < g_devices.size();) {
+        if (!g_devices[i].program) {
+            ++i;
+            continue;
+        }
+        before.push_back(g_devices[i].id);
+        FreeDevice(&g_devices[i]);
+        g_devices.erase(g_devices.begin() + i);
+    }
+    for (Device& p : now) {
+        after.push_back(p.id);
+        g_devices.push_back(std::move(p));
+    }
+    return before != after;
+}
+
 static Device* DefaultDevice(bool mic) {
     for (Device& d : g_devices)
         if (d.mic == mic && d.isDefault) return &d;
@@ -286,12 +423,14 @@ static Device* DefaultDevice(bool mic) {
 
 static void SetPercent(Device* d, int percent) {
     percent = std::min(std::max(percent, 0), 100);
-    d->volume->SetMasterVolumeLevelScalar(percent / 100.0f, nullptr);
+    for (ISimpleAudioVolume* session : d->sessions) session->SetMasterVolume(percent / 100.0f, nullptr);
+    if (d->volume) d->volume->SetMasterVolumeLevelScalar(percent / 100.0f, nullptr);
     ReadVolume(d);
 }
 
 static void SetMuted(Device* d, bool muted) {
-    d->volume->SetMute(muted, nullptr);
+    for (ISimpleAudioVolume* session : d->sessions) session->SetMute(muted, nullptr);
+    if (d->volume) d->volume->SetMute(muted, nullptr);
     ReadVolume(d);
 }
 
@@ -527,7 +666,7 @@ struct Hint {
     const wchar_t *keys, *what;
 };
 static const Hint kHints[] = {
-    {L"\u2191\u2193", L"device"}, {L"\u2190\u2192", L"volume"}, {L"M", L"mute"}, {L"Enter", L"make default"}, {L"Esc", L"close"},
+    {L"\u2191\u2193", L"select"}, {L"\u2190\u2192", L"volume"}, {L"M", L"mute"}, {L"Enter", L"make default"}, {L"Esc", L"close"},
 };
 
 static bool g_shown;
@@ -596,7 +735,7 @@ static void PaintPanel(HWND hwnd) {
         for (int i = 0; i < (int)g_devices.size(); ++i) {
             const Device& d = g_devices[i];
             const RECT r = RowRect(i);
-            if (i && d.mic && !g_devices[i - 1].mic) Fill(dc, {1, r.top, rc.right - 1, r.top + 1}, kBorder);
+            if (i && (d.mic != g_devices[i - 1].mic || d.program != g_devices[i - 1].program)) Fill(dc, {1, r.top, rc.right - 1, r.top + 1}, kBorder);
             if (i == selected) {
                 Fill(dc, r, kSelected);
                 Frame(dc, r, kAccent);
@@ -659,7 +798,16 @@ static void HidePanel(bool giveBack) {
     if (giveBack && GetForegroundWindow() == g_wnd && IsWindow(g_prev) && IsWindowVisible(g_prev) && !IsIconic(g_prev))
         SetForegroundWindow(g_prev);
     ShowWindow(g_wnd, SW_HIDE);
+    KillTimer(g_wnd, kTimerPrograms);
+    LoadPrograms(0);
     Log(L"panel closed, keyboard %s", giveBack ? L"given back" : L"left where it is");
+}
+
+// How many programs fit into the panel below the devices.
+static size_t RoomForPrograms() {
+    const int rows = (g_area.bottom - g_area.top) * 9 / 10 / std::max(1, RowHeight()) - 1;
+    const int devices = (int)std::count_if(g_devices.begin(), g_devices.end(), [](const Device& d) { return !d.program; });
+    return (size_t)std::max(0, rows - devices);
 }
 
 static void ShowPanel() {
@@ -675,6 +823,8 @@ static void ShowPanel() {
     const Device* d = DefaultDevice(false);
     if (!d && !g_devices.empty()) d = &g_devices[0];
     g_selId = d ? d->id : L"";
+    LoadPrograms(RoomForPrograms()); // "d" is not valid from here on
+    SetTimer(g_wnd, kTimerPrograms, 1000, nullptr);
     g_shown = true;
     g_opening = true;
     LayoutPanel();
@@ -686,7 +836,7 @@ static void ShowPanel() {
         return;
     }
     SetFocus(g_wnd);
-    Log(L"panel opened with %u devices on monitor %ld,%ld-%ld,%ld", (UINT)g_devices.size(), g_area.left, g_area.top,
+    Log(L"panel opened with %u rows on monitor %ld,%ld-%ld,%ld", (UINT)g_devices.size(), g_area.left, g_area.top,
         g_area.right, g_area.bottom);
 }
 
@@ -793,15 +943,36 @@ static void Refresh() { // after any change of volume
     if (g_barShown) InvalidateRect(g_barWnd, nullptr, FALSE);
 }
 
+// Devices came or went, or another one is the default.
+static void ReloadDevices() {
+    if (GetCapture() == g_wnd) ReleaseCapture();
+    g_drag = -1;
+    LoadDevices();
+    if (g_shown) LoadPrograms(RoomForPrograms());
+    if (Selected() < 0 && !g_devices.empty()) g_selId = g_devices[0].id;
+    Refresh();
+    if (g_shown) LayoutPanel();
+}
+
 static void Do(Action action, int times, bool byPointer) {
     if (action == kPanel) {
         if (g_shown) HidePanel(true);
         else ShowPanel();
         return;
     }
-    const bool mic = action >= kMicMute;
+    const bool mic = action >= kMicMute && action <= kMicUp;
     Device* d = DefaultDevice(mic);
-    if (d) {
+    if (action == kNextOutput) {
+        std::vector<const Device*> outputs;
+        for (const Device& output : g_devices)
+            if (!output.mic && !output.program) outputs.push_back(&output);
+        const auto now = std::find(outputs.begin(), outputs.end(), d);
+        const size_t next = now == outputs.end() ? 0 : (size_t)(now - outputs.begin() + 1) % outputs.size();
+        if (!outputs.empty() && outputs[next] != d) {
+            MakeDefault(*outputs[next]);
+            ReloadDevices(); // now, not when Windows reports it: the bar shows the new one
+        }
+    } else if (d) {
         if (action == kMute || action == kMicMute) SetMuted(d, !d->muted);
         else StepVolume(d, (action == kUp || action == kMicUp ? g_step : -g_step) * times);
         Log(L"%s: \"%s\" %d%%%s", kActions[action].name, d->name.c_str(), d->percent, d->muted ? L", muted" : L"");
@@ -852,7 +1023,7 @@ static void OnKeyDown(WPARAM vk, LPARAM lp) {
         SetMuted(d, !d->muted);
         break;
     case VK_RETURN:
-        if (!held && !d->isDefault) MakeDefault(*d);
+        if (!held && !d->isDefault && !d->program) MakeDefault(*d);
         return;
     default: return;
     }
@@ -1133,16 +1304,17 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(hwnd, kTimerDevices, 100, nullptr); // one change sends several: act on the last
         return 0;
     case WM_TIMER:
+        if (wp == kTimerPrograms) { // programs come and go while the panel is open
+            if (!g_shown || g_drag >= 0) return 0;
+            const bool others = LoadPrograms(RoomForPrograms());
+            if (Selected() < 0 && !g_devices.empty()) g_selId = g_devices[0].id;
+            if (others) LayoutPanel();
+            else InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         KillTimer(hwnd, wp);
         if (wp == kTimerBar) HideBar();
-        if (wp == kTimerDevices) {
-            if (GetCapture() == hwnd) ReleaseCapture();
-            g_drag = -1;
-            LoadDevices();
-            if (Selected() < 0 && !g_devices.empty()) g_selId = g_devices[0].id;
-            Refresh();
-            if (g_shown) LayoutPanel();
-        }
+        if (wp == kTimerDevices) ReloadDevices();
         return 0;
     case kMsgTray:
         if (lp == WM_MOUSEMOVE) GetCursorPos(&g_overIcon);
@@ -1330,7 +1502,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             Complain(L"\"" + opt.hotkeyName + L" " + opt.hotkey +
                      L"\" was not understood, so no hotkey was changed.\n\n"
                      L"Example: volpop.exe --hotkey mute Ctrl+Alt+M\n\n"
-                     L"The names are mute, down, up, mic_mute, mic_down, mic_up and panel.\n"
+                     L"The names are mute, down, up, mic_mute, mic_down, mic_up, panel and next_output.\n"
                      L"The key can also be \"none\". Keys other than F1-F24 need Ctrl, Alt or Win.");
     }
 

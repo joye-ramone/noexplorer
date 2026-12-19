@@ -7,7 +7,8 @@
 //
 // A notice appears as a card (icon, title, text) for a few seconds and then
 // shrinks to its icon. The icon stays until the sender removes the notice, or
-// until its time is over (30 seconds; [notices] ttl in notepop.ini).
+// until its time is over (30 seconds from the user's next key press or mouse move;
+// [notices] ttl in notepop.ini).
 // notepop never takes the keyboard.
 //
 // SHOWING A NOTICE
