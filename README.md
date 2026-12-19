@@ -916,8 +916,10 @@ when to show it, when to take it away, and what happens when it is chosen.
 - A notice appears as a card (icon, title, text) on an orange-brown background
   for six seconds, then shrinks to its icon with an orange line under it.
   Nothing blinks.
-- The icon stays until the sender takes the notice away, the sender ends, or
-  the notice is dismissed with a right-click.
+- A notice goes away by itself after 30 seconds (`ttl` in the ini). It goes
+  earlier when the sender takes it away, the sender ends, or it is dismissed
+  with a right-click. The orange row in the sender's list stays until that list
+  deals with it, so a missed notice can still be found there.
 - A click on a notice, or the hotkey (Win+Shift+G, the newest notice), tells
   the sender, which then does what the notice is about.
 - notepop never takes the keyboard, and is hidden while there is nothing to
@@ -958,11 +960,15 @@ hotkey=Win+Shift+G
 [place]
 corner=taskbar-left
 monitor=mouse
+[notices]
+ttl=30
 ```
 
 `corner` is `taskbar-left`, or `bottom-left`, `bottom-right`, `top-left` or
 `top-right` for a corner of the screen next to the taskbar. `monitor` is
 `mouse` or `primary`. The place is read again whenever the strip changes.
+`ttl` is how many seconds a notice stays, 0 for no limit; it is read again for
+each notice. Live items have no limit.
 
 ## Sending a notice from another program
 
@@ -983,11 +989,14 @@ NotePopShow(myWindow, key, L"Title", L"", icon, NOTEPOP_LIVE);   // a live item:
 ```
 
 `key` is the sender's own number for the notice; showing the same key again
-updates it. `NotePopShow` returns false when notepop is not running. Nothing is
-queued.
+updates it and starts its time again. `NotePopShow` returns false when notepop
+is not running. Nothing is queued.
 
 Checked with a script: a notice from the command line, the corner, the card
 shrinking to an icon, right-click, and the notices of `taskpop` and `traypop`.
+The time limit was checked too: 30 seconds without a setting, a notice shown
+again, `ttl=0`, live items, and a window that flashes again after its notice is
+gone.
 Live items were checked through `traypop`. Also checked, on both monitors'
 taskbars: following the mouse (about 0.15 s), and staying visible at a click on
 the taskbar, with the Start menu open, and when the mouse changes monitors while

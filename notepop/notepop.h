@@ -6,16 +6,19 @@
 // away, and what happens when the user chooses it.
 //
 // A notice appears as a card (icon, title, text) for a few seconds and then
-// shrinks to its icon. The icon stays until the sender removes the notice.
+// shrinks to its icon. The icon stays until the sender removes the notice, or
+// until its time is over (30 seconds; [notices] ttl in notepop.ini).
 // notepop never takes the keyboard.
 //
 // SHOWING A NOTICE
 //       NotePopShow(myWindow, key, L"Discord", L"Wants attention", icon, 0);
 //
 //   "key" is the sender's own number for the notice; (myWindow, key) names it.
-//   Showing the same key again updates the notice in place. The icon is copied
-//   at once, so the sender may destroy its icon afterwards. Returns false when
-//   notepop.exe is not running: nothing is queued, try again later if it matters.
+//   Showing the same key again updates the notice in place and starts its time
+//   again; one that was gone already appears as a new one. The sender is not told
+//   when the time is over. The icon is copied at once, so the sender may destroy
+//   its icon afterwards. Returns false when notepop.exe is not running: nothing
+//   is queued, try again later if it matters.
 //
 // TAKING IT AWAY
 //       NotePopRemove(myWindow, key);   // one notice

@@ -7,8 +7,9 @@
 // How it works
 //   Other programs send notices (notepop.h). A notice appears as a card (icon,
 //   title, text) on an orange-brown background for a few seconds and then
-//   shrinks to its icon. Nothing blinks: a new notice shows by its colour. The icon stays
-//   until the program that sent the notice takes it away. All notices sit in
+//   shrinks to its icon. Nothing blinks: a new notice shows by its colour. The icon goes
+//   away after 30 seconds ([notices] ttl), or earlier when the program that sent
+//   the notice takes it away. All notices sit in
 //   one strip at the left end of the taskbar, on the monitor the mouse is on;
 //   the strip is hidden while there are none. It never takes the keyboard.
 //
@@ -52,6 +53,8 @@
 //     corner=taskbar-left       on the taskbar; or a corner of the free area:
 //                               bottom-left, bottom-right, top-left, top-right
 //     monitor=mouse             the one the mouse is on, or primary
+//     [notices]
+//     ttl=30                    seconds a notice stays; 0 = until its sender takes it away
 //     [keys]
 //     hotkey=Win+Shift+G
 
@@ -78,6 +81,7 @@
 
 static const wchar_t kDefaultHotkey[] = L"Win+Shift+G";
 static const ULONGLONG kCardMs = 6000; // how long a new notice stays a card
+static const int kDefaultTtlSec = 30;  // how long a notice stays at all
 static const UINT kTickMs = 250;
 static const size_t kMaxItems = 12;    // older notices make room for new ones
 enum { kHotkeyId = 1 };
@@ -92,6 +96,7 @@ struct Item { // one notice
     bool quiet = false;      // never a card
     bool live = false;       // not a notice: an icon that stays (NOTEPOP_LIVE)
     ULONGLONG cardUntil = 0; // tick count until which it is a card
+    ULONGLONG expires = 0;   // tick count at which the notice goes away, 0 = never
     bool card = false;       // how it was laid out
     RECT rc = {};            // its place in the strip
 };
@@ -145,6 +150,7 @@ static std::wstring BoundedString(const WCHAR* s, size_t cap) {
     return std::wstring(s, n);
 }
 
+static bool IsExpired(const Item& item) { return !item.live && item.expires && GetTickCount64() >= item.expires; }
 static bool IsCard(const Item& item) { return !item.quiet && !item.live && GetTickCount64() < item.cardUntil; }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +390,10 @@ static void ShowNotice(const NotePopNotice& notice) {
     if (!lost) item.icon = copy;
     item.quiet = (notice.flags & NOTEPOP_QUIET) != 0;
     item.live = (notice.flags & NOTEPOP_LIVE) != 0;
+    if (!item.live) { // showing a notice again starts its time again
+        const int ttl = (int)GetPrivateProfileIntW(L"notices", L"ttl", kDefaultTtlSec, g_iniPath.c_str());
+        item.expires = ttl > 0 ? GetTickCount64() + (ULONGLONG)ttl * 1000 : 0;
+    }
     Log(L"show sender=%p key=%llX%s \"%s\" \"%s\"", sender, notice.key, item.live ? L" live" : item.quiet ? L" quiet" : L"",
         item.title.c_str(), item.text.c_str());
     Layout();
@@ -407,8 +417,8 @@ static void Choose(int index, int button) {
 }
 
 // A few times a second while there are notices: cards that have had their time
-// shrink to icons, notices of programs that are gone are dropped, and the strip
-// follows the mouse to another monitor and stays with its taskbar.
+// shrink to icons, notices that are too old or whose program is gone are dropped,
+// and the strip follows the mouse to another monitor and stays with its taskbar.
 static void Tick() {
     // Explorer may have ended or started: no strip, or one for another taskbar.
     bool changed = !IsWindow(g_strip) || WantedMonitor() != g_monitor ||
@@ -416,6 +426,9 @@ static void Tick() {
     for (int i = (int)g_items.size() - 1; i >= 0; --i) {
         if (g_items[i].sender && !IsWindow(g_items[i].sender)) {
             RemoveAt(i, L"sender gone");
+            changed = true;
+        } else if (IsExpired(g_items[i])) { // the sender is not told: its own list still has the mark
+            RemoveAt(i, L"its time is over");
             changed = true;
         } else if (g_items[i].card != IsCard(g_items[i])) {
             changed = true;

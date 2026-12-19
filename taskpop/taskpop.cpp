@@ -120,7 +120,10 @@ struct Row { // one open window
 struct Attention { // a window that wants the user
     HWND hwnd;
     bool noticed; // notepop has taken the notice for it
+    ULONGLONG lastFlash; // tick count
 };
+
+static const ULONGLONG kFlashPauseMs = 5000; // a flash after such a pause is a new event
 
 static HWND g_wnd;
 static std::vector<Attention> g_attention;
@@ -337,16 +340,21 @@ static Attention* FindAttention(HWND h) {
 // activated stays marked too.
 
 // A window flashed. Remember it and put up a notice. Flashing repeats, so a
-// notice that notepop did not take (it was not running) is offered again.
+// notice that notepop did not take (it was not running) is offered again. So is
+// one for a window that flashes again after a pause: notepop takes a notice away
+// after a while, and this is something new.
 static void AttentionOn(HWND h) {
     if (!IsTaskWindow(h) || h == GetForegroundWindow()) return;
     Attention* a = FindAttention(h);
     if (!a) {
-        g_attention.push_back({h, false});
+        g_attention.push_back({h, false, 0});
         a = &g_attention.back();
         Log(L"attention on %p \"%s\"", h, WindowTitle(h).c_str());
         SetTimer(g_wnd, kTimerAttention, 1000, nullptr);
     }
+    const ULONGLONG now = GetTickCount64();
+    if (now - a->lastFlash >= kFlashPauseMs) a->noticed = false;
+    a->lastFlash = now;
     if (!a->noticed) {
         const std::wstring exe = FileName(ProgramPath(AppProcess(h)));
         a->noticed = NotePopShow(g_wnd, (UINT64)(UINT_PTR)h, WindowTitle(h).c_str(), exe.c_str(), WindowIcon(h), 0);
