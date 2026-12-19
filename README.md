@@ -260,7 +260,8 @@ rights are needed.
    Nothing appears: the list stays hidden until the hotkey (Win+Shift+B).
    `traypop` also looks after `traycore`: when that is gone without having been
    closed with `--exit`, or was never started, `traypop` starts it from its own
-   folder after about five seconds, at most once a minute.
+   folder after about five seconds, at most once a minute. `start=0` under
+   `[core]` in `traypop.ini` turns this off.
 
 After a rebuild, repeat step 1 and start both programs again (steps 3 and 4).
 

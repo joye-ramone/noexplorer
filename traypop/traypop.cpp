@@ -9,7 +9,8 @@
 //   is what makes that program show its own menu or flyout.
 //   It can be closed and started again at any time without losing an icon.
 //   While traycore.exe is not running the list is empty and says so. When it was
-//   not closed but is gone, or was never started, it is started again after a few seconds.
+//   not closed but is gone, or was never started, it is started again after a few
+//   seconds; [core] start=0 in traypop.ini turns this off.
 //
 // Views
 //   list (default)  one row per icon: the icon, its title (the icon's
@@ -944,7 +945,7 @@ static void ConnectCore() {
 // never started, is started again: without it no icon is recorded. One that was
 // closed with --exit left a zero behind and stays closed. It gets a few seconds to
 // come up by itself first (both may be starting at logon), and one that keeps
-// ending is not started more than once a minute.
+// ending is not started more than once a minute. [core] start=0 turns this off.
 static void WatchCore() {
     static int missing;
     static ULONGLONG lastStart;
@@ -955,6 +956,7 @@ static void WatchCore() {
     }
     const ULONGLONG now = GetTickCount64();
     if (++missing < 5 || (lastStart && now - lastStart < 60000)) return;
+    if (!GetPrivateProfileIntW(L"core", L"start", 1, g_iniPath.c_str())) return;
     lastStart = now;
     wchar_t path[MAX_PATH] = L"";
     const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
