@@ -474,7 +474,8 @@ static void MakeDefault(const Device& d) { // the change comes back through Devi
 // ---------------------------------------------------------------------------
 
 static const COLORREF kBack = RGB(32, 32, 32), kBorder = RGB(84, 84, 84), kSelected = RGB(68, 68, 68),
-                      kAccent = RGB(96, 165, 250), kTrack = RGB(74, 74, 74), kLevel = RGB(76, 194, 107),
+                      kAccent = RGB(96, 165, 250), kTrack = RGB(16, 16, 16), kTrackEdge = RGB(140, 140, 140),
+                      kLevel = RGB(64, 220, 110),
                       kMuted = RGB(232, 82, 82), kText = RGB(236, 236, 236), kDim = RGB(150, 150, 150);
 static const UINT kTextFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
 
@@ -545,10 +546,12 @@ static void DrawGlyph(HDC dc, const Look& look, const RECT& rc, const Device& d)
     SelectObject(dc, old);
 }
 
+// The edge keeps the empty part visible on every background, also on the chosen row.
 static void DrawLevel(HDC dc, const RECT& rc, const Device& d) {
     Fill(dc, rc, kTrack);
-    RECT part = rc;
-    part.right = rc.left + MulDiv(rc.right - rc.left, d.percent, 100);
+    Frame(dc, rc, kTrackEdge);
+    RECT part = {rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1};
+    part.right = part.left + MulDiv(part.right - part.left, d.percent, 100);
     Fill(dc, part, d.muted ? kMuted : kLevel);
 }
 
@@ -646,7 +649,7 @@ static void PaintBar(HWND hwnd) {
         Text(dc, name, {left, look.Scale(6), right - widest.cx - look.Scale(8), middle}, kText);
         if (!found) return;
         Text(dc, PercentText(d), {right - widest.cx, look.Scale(6), right, middle}, d.muted ? kMuted : kText, DT_RIGHT);
-        DrawLevel(dc, {left, look.Scale(40), right, look.Scale(46)}, d);
+        DrawLevel(dc, {left, look.Scale(37), right, look.Scale(51)}, d);
     });
 }
 
@@ -695,7 +698,7 @@ static RECT RowRect(int index) {
 static RECT LevelRect(const RECT& row) { // the volume bar in a row
     const Look& look = g_panelLook;
     const int left = row.left + look.Scale(52) + g_nameWidth + look.Scale(16), middle = (row.top + row.bottom) / 2;
-    return {left, middle - look.Scale(3), row.right - look.Scale(68), middle + look.Scale(3)};
+    return {left, middle - look.Scale(7), row.right - look.Scale(68), middle + look.Scale(7)};
 }
 
 static void LayoutPanel() {
