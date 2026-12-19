@@ -1,0 +1,59 @@
+// The version shown in each program's Properties. All programs share this file;
+// CMakeLists.txt defines PART_... for the one being built.
+#include <winver.h>
+
+#include "version.h"
+
+#if defined(PART_TRAYCORE)
+#define NAME "traycore"
+#define DESCRIPTION "traycore: records the tray icons"
+#elif defined(PART_TRAYPOP)
+#define NAME "traypop"
+#define DESCRIPTION "traypop: list of tray icons"
+#elif defined(PART_TASKPOP)
+#define NAME "taskpop"
+#define DESCRIPTION "taskpop: list of open windows"
+#elif defined(PART_NOTEPOP)
+#define NAME "notepop"
+#define DESCRIPTION "notepop: notices on the taskbar"
+#elif defined(PART_VOLPOP)
+#define NAME "volpop"
+#define DESCRIPTION "volpop: sound and microphone volume"
+#elif defined(PART_TRAYTEST)
+#define NAME "traytest"
+#define DESCRIPTION "traytest: test of traycore and traypop"
+#elif defined(PART_DLGTEST)
+#define NAME "dlgtest"
+#define DESCRIPTION "dlgtest: test of the file dialog mod"
+#else
+#error no name and description for this program
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     NOEXPLORER_VERSION_MAJOR, NOEXPLORER_VERSION_MINOR, NOEXPLORER_VERSION_PATCH, NOEXPLORER_VERSION_BUILD
+PRODUCTVERSION  NOEXPLORER_VERSION_MAJOR, NOEXPLORER_VERSION_MINOR, NOEXPLORER_VERSION_PATCH, NOEXPLORER_VERSION_BUILD
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0" // English (United States), Unicode
+        BEGIN
+            VALUE "FileDescription", DESCRIPTION
+            VALUE "ProductName", "noexplorer"
+            VALUE "FileVersion", NOEXPLORER_VERSION_TEXT
+            VALUE "ProductVersion", NOEXPLORER_VERSION_TEXT
+            VALUE "InternalName", NAME
+            VALUE "OriginalFilename", NAME ".exe"
+            VALUE "LegalCopyright", "MIT licence"
+            VALUE "Comments", "https://github.com/joye-ramone/noexplorer"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

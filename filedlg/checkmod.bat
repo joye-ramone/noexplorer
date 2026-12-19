@@ -1,16 +1,8 @@
 @echo off
-rem Builds dlgtest.exe (the mod's code in a test program) with the installed Visual Studio (x64),
-rem and, when Windhawk is installed, compiles the mod itself the way Windhawk does, as a check.
+rem Compiles the mod the way Windhawk does, for 64-bit and 32-bit programs, as a check.
+rem Without Windhawk there is nothing to check with, and that is not an error.
 setlocal
-set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
-if not defined VS (echo Visual Studio not found & exit /b 1)
-call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
-cl /nologo /std:c++17 /O2 /W4 /EHsc /DUNICODE /D_UNICODE dlgtest.cpp || exit /b 1
-del /q dlgtest.obj 2>nul
-echo Build OK
-
 set "WH=%ProgramFiles%\Windhawk"
 if not exist "%WH%\Compiler\bin\clang++.exe" (echo Windhawk not found: the mod itself was not compiled & exit /b 0)
 for /d %%v in ("%WH%\Engine\*") do set "ENGINE=%%v"

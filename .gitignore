@@ -1,4 +1,6 @@
 # Build outputs (build.bat makes them again)
+/build/
+/out/
 *.exe
 *.obj
 *.pdb

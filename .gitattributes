@@ -1,2 +1,4 @@
+# Sources are kept with LF line ends on every machine.
+* text=auto eol=lf
 # Batch files need CRLF (labels and calls break with LF), also on GitHub's runner
 *.bat text eol=crlf

@@ -19,8 +19,9 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 | Volume | The volume and microphone icons, the window Windows shows on the volume keys | `volpop.exe` | [volpop](volpop) | First version, see [Volume](#volume-volpop) |
 | File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works, in daily use through Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
 
-Each part has its own folder with its own sources and `build.bat`. Commands in
-this file are run from the repository's top folder.
+Each part has its own folder with its own sources. One
+[build](#build-everything) makes all programs. Commands in this file are run
+from the repository's top folder.
 
 The hotkeys, as they come:
 
@@ -43,23 +44,42 @@ Each release on the [Releases](https://github.com/joye-ramone/noexplorer/release
 page has `noexplorer-windows-x64.zip`: the five programs, the two headers for
 other tools (`traycore.h`, `notepop.h`), the Windhawk mod's source, this file
 and the license. Unpack it into a folder of your choice and follow
-[Install](#install) from step 2. The programs are 64-bit and need Windows 10
-or 11; they are not signed.
+[Install](#install) from step 2. Releases after v0.3.0 also have the five
+programs as files of their own. The programs are 64-bit and need Windows 10 or
+11; they are not signed.
 
 A release is made by pushing a tag that starts with `v` (for example
-`v0.1.0`): the [build workflow](.github/workflows/build.yml) builds every part
-with Visual Studio on GitHub's Windows runner and attaches the zip. Every push
-to `main` builds too, and keeps the programs as a workflow artifact.
+`v0.1.0`): the [build workflow](.github/workflows/build.yml) builds everything
+with Visual Studio on GitHub's Windows runner, checks that each of the five
+programs has the version of the tag, and attaches the zip and the programs.
+Every push to `main` builds too, and keeps the programs as a workflow artifact.
 
 ## Build everything
 
-Needs Visual Studio with the C++ desktop tools (x64). No other dependencies.
+Needs Visual Studio with the C++ desktop tools (x64) and its components "C++
+Clang Compiler for Windows" and "C++ CMake tools for Windows" (which include
+Ninja). No other dependencies.
 
 ```powershell
-cmd /c build.bat
+cmd /c ".\build.bat"
 ```
 
-This runs the `build.bat` of each part, the same way the build workflow does.
+This puts all programs into `out`: the five above and the two test programs,
+`traytest.exe` and `dlgtest.exe`. When Windhawk is installed it also checks the
+[file dialog mod](#test-program). The build workflow runs the same file. The
+work files are in `build`; both folders can be deleted at any time, but `out`
+also has the settings (`.ini`) of programs that were run from there. A program
+that is running *from `out`* cannot be replaced; close it first with `--exit`.
+
+All programs have one version, shown in their Properties. It comes from git:
+the newest tag, plus the number of commits since it, the commit, and `-dirty`
+when files were changed (`0.3.0-1-g3a4af7a-dirty`). A build of a tagged commit
+is just `0.3.0`, and `0.0.0` means that it is not known, as in a build from a
+source zip. To give one yourself:
+
+```powershell
+cmd /c ".\build.bat -DNOEXPLORER_VERSION=1.2.3"
+```
 
 The parts are separate programs on purpose. While these are experiments, one
 program per feature keeps each one small, clear, and replaceable without
@@ -196,15 +216,8 @@ menu and takes the keyboard back afterwards.)
 
 ## Build
 
-Needs Visual Studio with the C++ desktop tools (x64). No other dependencies.
-
-```powershell
-cmd /c ".\traypop\build.bat"
-```
-
-This makes `traycore.exe`, `traypop.exe` and `traytest.exe` in the `traypop` folder.
-If `traycore.exe` is running *from that folder*, the build cannot replace it;
-close it first with `.\traypop\traycore.exe --exit`.
+See [Build everything](#build-everything): `traycore.exe`, `traypop.exe` and
+`traytest.exe` are in `out` afterwards.
 
 ## Install
 
@@ -222,7 +235,7 @@ rights are needed.
    if (Test-Path "$dir\traypop.exe") { & "$dir\traypop.exe" --exit }
    if (Test-Path "$dir\traycore.exe") { & "$dir\traycore.exe" --exit }
    Start-Sleep -Seconds 1
-   Copy-Item .\traypop\traycore.exe, .\traypop\traypop.exe, .\traypop\traycore.h $dir
+   Copy-Item .\out\traycore.exe, .\out\traypop.exe, .\traypop\traycore.h $dir
    ```
 
 2. Create the logon task for the recorder (once). A scheduled task is used
@@ -278,7 +291,7 @@ if (Test-Path "$dir\taskpop.exe") { & "$dir\taskpop.exe" --exit }
 if (Test-Path "$dir\notepop.exe") { & "$dir\notepop.exe" --exit }
 if (Test-Path "$dir\volpop.exe") { & "$dir\volpop.exe" --exit }
 Start-Sleep -Seconds 1
-Copy-Item .\taskpop\taskpop.exe, .\notepop\notepop.exe, .\notepop\notepop.h, .\volpop\volpop.exe $dir
+Copy-Item .\out\taskpop.exe, .\out\notepop.exe, .\out\volpop.exe, .\notepop\notepop.h $dir
 & "$dir\notepop.exe"
 & "$dir\taskpop.exe"
 & "$dir\volpop.exe"
@@ -681,7 +694,7 @@ through the list and through `traycore.exe` directly, and checks that the
 expected callbacks arrive. Both programs must be running.
 
 ```powershell
-.\traypop\traytest.exe
+.\out\traytest.exe
 ```
 
 - `--ui "ARGS"` also closes and restarts the list (with the arguments it is
@@ -765,14 +778,22 @@ Not checked yet:
 | [traycore.cpp](traypop/traycore.cpp) | The recorder |
 | [traypop.cpp](traypop/traypop.cpp) | The list |
 | [traytest.cpp](traypop/traytest.cpp) | End-to-end test |
-| [build.bat](traypop/build.bat) | Builds all three programs |
 
-The other parts are one source file each: [taskpop.cpp](taskpop/taskpop.cpp)
-with its [build.bat](taskpop/build.bat), and
-[notepop.cpp](notepop/notepop.cpp) with [notepop.h](notepop/notepop.h) (the
-protocol for senders) and its [build.bat](notepop/build.bat). `traypop.cpp`
-and `taskpop.cpp` include `notepop.h`, and `taskpop.cpp` includes
-`traycore.h`, straight from the other folders.
+The other parts are one source file each: [taskpop.cpp](taskpop/taskpop.cpp),
+[volpop.cpp](volpop/volpop.cpp), and [notepop.cpp](notepop/notepop.cpp) with
+[notepop.h](notepop/notepop.h) (the protocol for senders). `traypop.cpp` and
+`taskpop.cpp` include `notepop.h`, and `taskpop.cpp` includes `traycore.h`,
+straight from the other folders.
+
+Shared by all parts:
+
+| File | |
+|---|---|
+| [build.bat](build.bat) | Finds Visual Studio, builds everything, checks the mod |
+| [CMakeLists.txt](CMakeLists.txt) | The programs, the compiler's options, the version |
+| [version.rc](common/version.rc) | Name, description and version in each program's Properties |
+| [version.h.in](common/version.h.in) | The version for the sources; CMake fills it in |
+| [poplist.h](common/poplist.h) | The common look of the two lists |
 
 # Tasks: taskpop
 
@@ -815,13 +836,10 @@ and everything else is the same.
 
 ## Build and run taskpop
 
-```powershell
-cmd /c ".\taskpop\build.bat"
-```
-
-This makes `taskpop.exe` in the `taskpop` folder. It can be run from there, or
-copied to the folder with the other programs (see [Install](#install)). It is
-one file; its settings are kept in `taskpop.ini` next to it:
+After the [build](#build-everything) `taskpop.exe` is in `out`. It can be run
+from there, or copied to the folder with the other programs (see
+[Install](#install)). It is one file; its settings are kept in `taskpop.ini`
+next to it:
 
 ```ini
 [keys]
@@ -835,13 +853,13 @@ hints=1
 `hints=0` hides the key hints.
 
 ```powershell
-.\taskpop\taskpop.exe
+.\out\taskpop.exe
 ```
 
 Nothing appears: it waits for the hotkey. To end it:
 
 ```powershell
-.\taskpop\taskpop.exe --exit
+.\out\taskpop.exe --exit
 ```
 
 ## Using taskpop
@@ -992,9 +1010,7 @@ tray icons that change often as live items
 ([three modes](#three-modes-for-an-icon)). Both work without notepop; the
 marks in their lists do not depend on it.
 
-```powershell
-cmd /c ".\notepop\build.bat"
-```
+After the [build](#build-everything) `notepop.exe` is in `out`:
 
 ```
 notepop.exe [--log FILE] [--hotkey COMBO]
@@ -1097,9 +1113,7 @@ wheel. The panel closes when another window gets the keyboard.
 Changing the sound's volume switches it on again when it was muted. The
 microphone is only switched on by making it louder, never by making it quieter.
 
-```powershell
-cmd /c ".\volpop\build.bat"
-```
+After the [build](#build-everything) `volpop.exe` is in `out`:
 
 ```
 volpop.exe [--log FILE] [--hotkey NAME COMBO]
@@ -1297,17 +1311,18 @@ it is, replaces Windhawk's functions with small stand-ins, shows one dialog,
 lets the mod work on it, writes down what the dialog looks like, and closes it
 after two seconds.
 
-    cmd /c filedlg\build.bat
-    filedlg\dlgtest.exe open report.txt
-    filedlg\dlgtest.exe old report.txt 2 size.width=1000 size.height=700
+    cmd /c ".\build.bat"
+    out\dlgtest.exe open report.txt
+    out\dlgtest.exe old report.txt 2 size.width=1000 size.height=700
 
 The first word is the dialog: `open`, `save`, `folder` (kinds 1 and 2), `old`,
 `oldsave` (kind 3). `name=value` sets a setting of the mod; `test.folder=PATH`
 is where the dialog starts, `test.go=PATH` sends it to another folder after a
 second, `test.setmode=1` switches the view by hand after a second.
 
-`build.bat` also compiles the mod itself with Windhawk's compiler, for 64-bit
-and 32-bit programs, as a check that Windhawk will accept it.
+`build.bat` also runs `filedlg\checkmod.bat`: it compiles the mod itself with
+Windhawk's compiler, for 64-bit and 32-bit programs, as a check that Windhawk
+will accept it. Without Windhawk this step is skipped.
 
 ## Status of the mod
 
@@ -1349,7 +1364,7 @@ Not checked:
 |---|---|
 | [file-dialog-fixed-view.wh.cpp](filedlg/file-dialog-fixed-view.wh.cpp) | The mod |
 | [dlgtest.cpp](filedlg/dlgtest.cpp) | The test program |
-| [build.bat](filedlg/build.bat) | Builds the test program, compile-checks the mod |
+| [checkmod.bat](filedlg/checkmod.bat) | Compiles the mod with Windhawk's compiler, as a check |
 
 # License
 
