@@ -1102,8 +1102,8 @@ The time limit was checked too: 30 seconds without a setting, a notice shown
 again, `ttl=0`, live items, and a window that flashes again after its notice is
 gone.
 Live items were checked through `traypop`. Also checked, on both monitors'
-taskbars: following the mouse (about 0.15 s), and staying visible at a click on
-the taskbar, with the Start menu open, and when the mouse changes monitors while
+taskbars: following the mouse (about 0.05 s, at most 0.08 s), and staying
+visible at a click on the taskbar, with the Start menu open, and when the mouse changes monitors while
 it is open (screen pictures every 13 ms, the strip was in all of them). A strip
 that was destroyed, as happens when Explorer restarts, came back after 0.25 s.
 Not checked: a real restart of Explorer, the hotkey, the corners next to the

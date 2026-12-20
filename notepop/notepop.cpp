@@ -104,9 +104,10 @@ static const wchar_t kDefaultHotkey[] = L"Win+Shift+G";
 static const ULONGLONG kCardMs = 6000; // how long a new notice stays a card
 static const int kDefaultTtlSec = 30;  // how long a notice stays at all
 static const UINT kTickMs = 250;
+static const UINT kFollowMs = 50; // how often it is looked which monitor the mouse is on
 static const size_t kMaxItems = 12;    // older notices make room for new ones
 enum { kHotkeyId = 1 };
-enum { kTimerTick = 1, kTimerUpdate = 2 };
+enum { kTimerTick = 1, kTimerUpdate = 2, kTimerFollow = 3 };
 enum : UINT { kMsgReloadHotkey = WM_APP + 20, kMsgUpdate = WM_APP + 21 };
 
 struct Item { // one notice
@@ -332,6 +333,7 @@ static bool ChooseStrip(HMONITOR mon) {
 static void Layout() {
     if (g_items.empty()) {
         KillTimer(g_wnd, kTimerTick);
+        KillTimer(g_wnd, kTimerFollow);
         if (g_strip) ShowWindow(g_strip, SW_HIDE);
         return;
     }
@@ -352,6 +354,8 @@ static void Layout() {
     if (mon != g_monitor) Log(L"strip on monitor %ld,%ld-%ld,%ld", mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom);
     g_monitor = mon;
     SetTimer(g_wnd, kTimerTick, kTickMs, nullptr); // also tries again when the strip could not be made
+    if (g_followMouse) SetTimer(g_wnd, kTimerFollow, kFollowMs, nullptr);
+    else KillTimer(g_wnd, kTimerFollow);
     if (!ChooseStrip(mon)) return;
     UINT dpiX = 96, dpiY = 96;
     if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) g_dpi = dpiX;
@@ -507,8 +511,9 @@ static bool Age(Item* item, bool visible, DWORD lastInput) {
 
 // A few times a second while there are notices: cards that have had their time
 // shrink to icons, notices that are too old or whose program is gone are dropped,
-// and the strip follows the mouse to another monitor, stays with its taskbar, and
-// makes room for a full screen window.
+// and the strip stays with its taskbar and makes room for a full screen window.
+// Following the mouse to another monitor has a faster timer of its own, because
+// that look costs much less than these.
 static void Tick() {
     // Explorer may have ended or started: no strip, or one for another taskbar.
     bool changed = !IsWindow(g_strip) || WantedMonitor() != g_monitor ||
@@ -943,6 +948,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == kTimerTick) Tick();
+        if (wp == kTimerFollow && WantedMonitor() != g_monitor) Layout();
         if (wp == kTimerUpdate) CheckUpdatesIfDue();
         return 0;
     case WM_DISPLAYCHANGE:
