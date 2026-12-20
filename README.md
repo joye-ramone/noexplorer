@@ -853,7 +853,7 @@ Shared by all parts:
 | [CMakeLists.txt](CMakeLists.txt) | The programs, the compiler's options, the version |
 | [version.rc](common/version.rc) | Name, description and version in each program's Properties |
 | [version.h.in](common/version.h.in) | The version for the sources; CMake fills it in |
-| [poplist.h](common/poplist.h) | The common look of the two lists |
+| [poplist.h](common/poplist.h) | The common look of the two lists; volpop uses its fonts |
 | [third_party/ghupdate](third_party/ghupdate) | Finds, downloads and installs a release from GitHub (unmodified); compiled into notepop |
 
 # Tasks: taskpop
@@ -1145,10 +1145,12 @@ keys, and a separate microphone icon.
 
 - A small **bar** shows each change for about a second, on the monitor of the
   active window: green, or red while muted. It never takes the keyboard, and
-  clicks go through it.
+  clicks go through it. Bar and panel use the font of
+  [the lists](#the-look-of-the-lists).
 - The **panel** lists every output device and microphone, for use from the
-  keyboard. The ones in use have a blue mark. Below them are the programs that
-  use the sound, each with its own volume, as in Windows' volume mixer.
+  keyboard. The ones in use have a coloured mark and name, blue for the output and
+  orange for the input. Below them are the programs that use the sound, each
+  with its own volume, as in Windows' volume mixer.
 - A **tray icon** shows the microphone, with a red line while it is muted.
   Click mutes it, right-click opens the panel, the wheel changes its level.
 - The **wheel over the taskbar** changes the volume, for the times the taskbar

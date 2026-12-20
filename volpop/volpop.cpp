@@ -73,6 +73,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "../common/poplist.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -476,12 +477,15 @@ static void MakeDefault(const Device& d) { // the change comes back through Devi
 static const COLORREF kBack = RGB(32, 32, 32), kBorder = RGB(84, 84, 84), kSelected = RGB(68, 68, 68),
                       kAccent = RGB(96, 165, 250), kTrack = RGB(16, 16, 16), kTrackEdge = RGB(140, 140, 140),
                       kLevel = RGB(64, 220, 110),
-                      kMuted = RGB(232, 82, 82), kText = RGB(236, 236, 236), kDim = RGB(150, 150, 150);
+                      kMuted = RGB(232, 82, 82), kText = RGB(236, 236, 236), kDim = RGB(150, 150, 150),
+                      kGroupLine = RGB(120, 120, 120);
+static const COLORREF kOutput = kAccent, kInput = RGB(250, 176, 80); // the mark and the name of the device in use
 static const UINT kTextFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
 
 struct Look { // sizes and fonts for one monitor scaling; the bar and the panel can be on different monitors
     UINT dpi = 0;
-    HFONT font = nullptr, glyphs = nullptr;
+    PopListFonts fonts; // those of traypop's and taskpop's lists
+    HFONT glyphs = nullptr;
     int Scale(int v) const { return MulDiv(v, (int)dpi, 96); }
 };
 static Look g_panelLook, g_barLook;
@@ -504,7 +508,7 @@ static HFONT GlyphFont(int height) { // Windows 11's icon font, or Windows 10's;
 }
 
 static void FreeLook(Look* look) {
-    if (look->font) DeleteObject(look->font);
+    PopListFreeFonts(&look->fonts);
     if (look->glyphs) DeleteObject(look->glyphs);
     *look = Look();
 }
@@ -513,10 +517,8 @@ static void EnsureLook(Look* look, UINT dpi) {
     if (look->dpi == dpi) return;
     FreeLook(look);
     look->dpi = dpi;
-    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
-    look->font = CreateFontIndirectW(&ncm.lfMessageFont);
-    look->glyphs = GlyphFont(look->Scale(20));
+    PopListEnsureFonts(&look->fonts, dpi);
+    look->glyphs = GlyphFont(look->Scale(26));
 }
 
 static void Fill(HDC dc, const RECT& rc, COLORREF colour) {
@@ -564,7 +566,7 @@ static void PaintBuffered(HWND hwnd, const Look& look, Draw draw) {
     GetClientRect(hwnd, &rc);
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp), oldFont = SelectObject(mem, look.font);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp), oldFont = SelectObject(mem, look.fonts.rows);
     SetBkMode(mem, TRANSPARENT);
     Fill(mem, rc, kBack);
     draw(mem, rc);
@@ -618,7 +620,7 @@ static void ShowBar(bool mic, bool byPointer) {
     EnsureLook(&g_barLook, dpi);
     g_barMic = mic;
     g_barShown = true;
-    const int width = g_barLook.Scale(400), height = g_barLook.Scale(60);
+    const int width = g_barLook.Scale(520), height = g_barLook.Scale(76);
     SetWindowPos(g_barWnd, HWND_TOPMOST, area.left + (area.right - area.left - width) / 2,
                  area.bottom - height - g_barLook.Scale(60), width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_barWnd, nullptr, FALSE);
@@ -641,15 +643,15 @@ static void PaintBar(HWND hwnd) {
         none.muted = true;
         none.name = g_barMic ? L"No microphone" : L"No output device";
         const Device& d = found ? *found : none;
-        const int left = look.Scale(52), right = rc.right - look.Scale(16), middle = look.Scale(34);
+        const int left = look.Scale(64), right = rc.right - look.Scale(20), middle = look.Scale(40);
         DrawGlyph(dc, look, {0, 0, left, rc.bottom}, d);
         SIZE widest = {};
         GetTextExtentPoint32W(dc, L"Muted", 5, &widest);
         const std::wstring name = d.detail.empty() ? d.name : d.name + L" (" + d.detail + L")";
-        Text(dc, name, {left, look.Scale(6), right - widest.cx - look.Scale(8), middle}, kText);
+        Text(dc, name, {left, look.Scale(8), right - widest.cx - look.Scale(10), middle}, kText);
         if (!found) return;
-        Text(dc, PercentText(d), {right - widest.cx, look.Scale(6), right, middle}, d.muted ? kMuted : kText, DT_RIGHT);
-        DrawLevel(dc, {left, look.Scale(37), right, look.Scale(51)}, d);
+        Text(dc, PercentText(d), {right - widest.cx, look.Scale(8), right, middle}, d.muted ? kMuted : kText, DT_RIGHT);
+        DrawLevel(dc, {left, look.Scale(45), right, look.Scale(63)}, d);
     });
 }
 
@@ -665,10 +667,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // The panel
 // ---------------------------------------------------------------------------
 
-struct Hint {
-    const wchar_t *keys, *what;
-};
-static const Hint kHints[] = {
+static const PopListHint kHints[] = {
     {L"\u2191\u2193", L"select"}, {L"\u2190\u2192", L"volume"}, {L"M", L"mute"}, {L"Enter", L"make default"}, {L"Esc", L"close"},
 };
 
@@ -679,8 +678,11 @@ static RECT g_area;          // work area of the monitor the panel is on
 static std::wstring g_selId; // the selected device; its id, because devices come and go
 static int g_nameWidth, g_drag = -1;
 
-static int RowHeight() { return g_panelLook.Scale(48); }
+static int RowHeight() { return g_panelLook.Scale(60); }
 static int Margin() { return g_panelLook.Scale(4); }
+static int NameLeft() { return g_panelLook.Scale(64); }     // in a row: the picture is to the left of it
+static int PercentWidth() { return g_panelLook.Scale(84); } // at a row's right end
+static int HintsHeight() { return g_hints ? PopListHintsHeight(g_panelLook.fonts) : 0; }
 
 static int Selected() {
     for (size_t i = 0; i < g_devices.size(); ++i)
@@ -688,47 +690,69 @@ static int Selected() {
     return -1;
 }
 
+// The rows are in three groups, each under a line with its name.
+enum Group { kOutputs, kInputs, kPrograms };
+static Group GroupOf(const Device& d) { return d.program ? kPrograms : d.mic ? kInputs : kOutputs; }
+static bool BeginsGroup(int index) { return !index || GroupOf(g_devices[index]) != GroupOf(g_devices[index - 1]); }
+static int GroupHeight() { return g_panelLook.fonts.hintsHeight + g_panelLook.Scale(10); }
+
+static int RowTop(int index) { // with the number of rows: where the last one ends
+    int top = Margin() + index * RowHeight();
+    for (int i = 0; i <= index && i < (int)g_devices.size(); ++i)
+        if (BeginsGroup(i)) top += GroupHeight();
+    return top;
+}
+
 static RECT RowRect(int index) {
     RECT client;
     GetClientRect(g_wnd, &client);
-    const int top = Margin() + index * RowHeight();
+    const int top = RowTop(index);
     return {Margin(), top, client.right - Margin(), top + RowHeight()};
 }
 
 static RECT LevelRect(const RECT& row) { // the volume bar in a row
     const Look& look = g_panelLook;
-    const int left = row.left + look.Scale(52) + g_nameWidth + look.Scale(16), middle = (row.top + row.bottom) / 2;
-    return {left, middle - look.Scale(7), row.right - look.Scale(68), middle + look.Scale(7)};
+    const int left = row.left + NameLeft() + g_nameWidth + look.Scale(20), middle = (row.top + row.bottom) / 2;
+    return {left, middle - look.Scale(9), row.right - PercentWidth(), middle + look.Scale(9)};
 }
 
 static void LayoutPanel() {
     const Look& look = g_panelLook;
     HDC dc = GetDC(g_wnd);
-    HGDIOBJ old = SelectObject(dc, look.font);
-    int widest = look.Scale(120), hints = look.Scale(8);
+    HGDIOBJ old = SelectObject(dc, look.fonts.rows);
+    int widest = look.Scale(160);
+    for (const Device& d : g_devices) widest = std::max(widest, PopListTextWidth(dc, d.name.c_str(), d.name.size()));
+    SelectObject(dc, look.fonts.hints);
     for (const Device& d : g_devices) {
-        SIZE name = {}, detail = {};
         const std::wstring second = d.detail + L", default";
-        GetTextExtentPoint32W(dc, d.name.c_str(), (int)d.name.size(), &name);
-        GetTextExtentPoint32W(dc, second.c_str(), (int)second.size(), &detail);
-        widest = std::max<int>(widest, std::max(name.cx, detail.cx));
+        widest = std::max(widest, PopListTextWidth(dc, second.c_str(), second.size()));
     }
-    for (const Hint& h : kHints) {
-        SIZE keys = {}, what = {};
-        GetTextExtentPoint32W(dc, h.keys, (int)wcslen(h.keys), &keys);
-        GetTextExtentPoint32W(dc, h.what, (int)wcslen(h.what), &what);
-        hints += keys.cx + look.Scale(5) + what.cx + look.Scale(14);
-    }
+    const int letter = PopListTextWidth(dc, L" ", 1);
+    int hints = look.Scale(26); // the line as PopListDrawHints() draws it
+    for (const PopListHint& h : kHints) hints += (int)(wcslen(h.keys) + 1 + wcslen(h.what) + 3) * letter;
     SelectObject(dc, old);
     ReleaseDC(g_wnd, dc);
-    g_nameWidth = std::min(widest, look.Scale(300));
-    int width = 2 * Margin() + look.Scale(52) + g_nameWidth + look.Scale(16) + look.Scale(220) + look.Scale(68);
+    g_nameWidth = std::min(widest, look.Scale(420));
+    int width = 2 * Margin() + NameLeft() + g_nameWidth + look.Scale(20) + look.Scale(300) + PercentWidth();
     if (g_hints) width = std::max(width, hints);
-    const int height = 2 * Margin() + std::max<int>(1, (int)g_devices.size()) * RowHeight() + (g_hints ? look.Scale(26) : 0);
+    const int height = (g_devices.empty() ? Margin() + RowHeight() : RowTop((int)g_devices.size())) + Margin() + HintsHeight();
     SetWindowPos(g_wnd, HWND_TOPMOST, g_area.left + (g_area.right - g_area.left - width) / 2,
                  g_area.top + (g_area.bottom - g_area.top - height) / 2, width, height,
                  SWP_NOACTIVATE | (g_shown ? SWP_SHOWWINDOW : 0));
     InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void DrawGroup(HDC dc, const Look& look, const RECT& rc, Group group) {
+    static const wchar_t* const names[] = {L"Output", L"Input", L"Programs"};
+    static const COLORREF colours[] = {kOutput, kInput, RGB(206, 206, 206)};
+    const std::wstring name = names[group];
+    HGDIOBJ old = SelectObject(dc, look.fonts.hints);
+    const int half = PopListTextWidth(dc, name.c_str(), name.size()) / 2 + look.Scale(12);
+    const int centre = (rc.left + rc.right) / 2, top = (rc.top + rc.bottom) / 2 - look.Scale(1);
+    Fill(dc, {rc.left, top, centre - half, top + look.Scale(2)}, kGroupLine);
+    Fill(dc, {centre + half, top, rc.right, top + look.Scale(2)}, kGroupLine);
+    Text(dc, name, rc, colours[group], DT_CENTER);
+    SelectObject(dc, old);
 }
 
 static void PaintPanel(HWND hwnd) {
@@ -738,37 +762,36 @@ static void PaintPanel(HWND hwnd) {
         for (int i = 0; i < (int)g_devices.size(); ++i) {
             const Device& d = g_devices[i];
             const RECT r = RowRect(i);
-            if (i && (d.mic != g_devices[i - 1].mic || d.program != g_devices[i - 1].program)) Fill(dc, {1, r.top, rc.right - 1, r.top + 1}, kBorder);
+            if (BeginsGroup(i)) DrawGroup(dc, look, {r.left + look.Scale(8), r.top - GroupHeight(), r.right - look.Scale(8), r.top}, GroupOf(d));
             if (i == selected) {
                 Fill(dc, r, kSelected);
                 Frame(dc, r, kAccent);
             }
-            if (d.isDefault) // the blue mark: this one is in use
-                Fill(dc, {r.left + look.Scale(4), r.top + look.Scale(8), r.left + look.Scale(7), r.bottom - look.Scale(8)}, kAccent);
-            DrawGlyph(dc, look, {r.left + look.Scale(8), r.top, r.left + look.Scale(50), r.bottom}, d);
-            const int left = r.left + look.Scale(52), middle = (r.top + r.bottom) / 2;
-            Text(dc, d.name, {left, r.top + look.Scale(5), left + g_nameWidth, middle}, kText);
+            const COLORREF inUse = d.mic ? kInput : kOutput;
+            if (d.isDefault) // the mark: this one is in use
+                Fill(dc, {r.left + look.Scale(4), r.top + look.Scale(8), r.left + look.Scale(7), r.bottom - look.Scale(8)}, inUse);
+            DrawGlyph(dc, look, {r.left + look.Scale(10), r.top, r.left + look.Scale(60), r.bottom}, d);
+            const int left = r.left + NameLeft(), right = left + g_nameWidth;
             std::wstring second = d.detail;
             if (d.isDefault) second += second.empty() ? L"default" : L", default";
-            Text(dc, second, {left, middle, left + g_nameWidth, r.bottom - look.Scale(5)}, kDim);
+            if (second.empty()) {
+                Text(dc, d.name, {left, r.top, right, r.bottom}, d.isDefault ? inUse : kText);
+            } else {
+                const int top = r.top + (r.bottom - r.top - look.fonts.rowsHeight - look.fonts.hintsHeight) / 2;
+                const int middle = top + look.fonts.rowsHeight;
+                Text(dc, d.name, {left, top, right, middle}, d.isDefault ? inUse : kText);
+                HGDIOBJ old = SelectObject(dc, look.fonts.hints);
+                Text(dc, second, {left, middle, right, middle + look.fonts.hintsHeight}, kDim);
+                SelectObject(dc, old);
+            }
             DrawLevel(dc, LevelRect(r), d);
-            Text(dc, PercentText(d), {r.right - look.Scale(64), r.top, r.right - look.Scale(12), r.bottom},
+            Text(dc, PercentText(d), {r.right - PercentWidth(), r.top, r.right - look.Scale(14), r.bottom},
                  d.muted ? kMuted : kText, DT_RIGHT);
         }
         if (g_devices.empty()) Text(dc, L"No sound devices", {0, Margin(), rc.right, Margin() + RowHeight()}, kDim, DT_CENTER);
-        if (!g_hints) return;
-        const int top = rc.bottom - look.Scale(26);
-        Fill(dc, {1, top, rc.right - 1, top + 1}, kBorder);
-        int x = look.Scale(8);
-        for (const Hint& h : kHints) {
-            SIZE keys = {}, what = {};
-            GetTextExtentPoint32W(dc, h.keys, (int)wcslen(h.keys), &keys);
-            GetTextExtentPoint32W(dc, h.what, (int)wcslen(h.what), &what);
-            Text(dc, h.keys, {x, top, x + keys.cx + 1, rc.bottom}, RGB(196, 196, 196));
-            x += keys.cx + look.Scale(5);
-            Text(dc, h.what, {x, top, x + what.cx + 1, rc.bottom}, RGB(134, 134, 134));
-            x += what.cx + look.Scale(14);
-        }
+        if (g_hints)
+            PopListDrawHints(dc, look.fonts, {1, rc.bottom - HintsHeight(), rc.right - 1, rc.bottom - 1},
+                             {std::begin(kHints), std::end(kHints)}, L"", PopListKill());
     });
 }
 
@@ -808,7 +831,7 @@ static void HidePanel(bool giveBack) {
 
 // How many programs fit into the panel below the devices.
 static size_t RoomForPrograms() {
-    const int rows = (g_area.bottom - g_area.top) * 9 / 10 / std::max(1, RowHeight()) - 1;
+    const int rows = ((g_area.bottom - g_area.top) * 9 / 10 - 2 * Margin() - 3 * GroupHeight() - HintsHeight()) / std::max(1, RowHeight());
     const int devices = (int)std::count_if(g_devices.begin(), g_devices.end(), [](const Device& d) { return !d.program; });
     return (size_t)std::max(0, rows - devices);
 }
@@ -1055,7 +1078,7 @@ static void OnMouseDown(POINT pt) {
     Select(index);
     const RECT row = RowRect(index);
     RECT level = LevelRect(row);
-    if (pt.x < row.left + g_panelLook.Scale(50)) { // the picture
+    if (pt.x < row.left + g_panelLook.Scale(60)) { // the picture
         SetMuted(&g_devices[index], !g_devices[index].muted);
         Refresh();
     } else if (pt.x >= level.left - g_panelLook.Scale(6) && pt.x < level.right + g_panelLook.Scale(6)) {

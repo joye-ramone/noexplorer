@@ -1,6 +1,7 @@
 // poplist.h - what the two lists, traypop's and taskpop's, have in common: their
 // width, their fonts, the title line, the line of key hints at the bottom, finding a row by
 // typing, and ending the program behind a row. Both programs compile it in, so that the lists cannot drift apart.
+// volpop uses the fonts and the line of key hints.
 //
 // FINDING BY TYPING
 //   Letters typed into an open list select the first row that has them in its
