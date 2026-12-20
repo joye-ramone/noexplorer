@@ -950,7 +950,8 @@ static void WatchCore() {
     static int missing;
     static ULONGLONG lastStart;
     const bool closed = g_shared && g_shared->magic == TRAYCORE_MAGIC && !g_shared->coreWindow;
-    if (g_core || closed) {
+    const bool waiting = FindWindowW(TRAYCORE_WINDOW_CLASS, nullptr) != nullptr; // for Explorer's taskbar, after logon
+    if (g_core || closed || waiting) {
         missing = 0;
         return;
     }

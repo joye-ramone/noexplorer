@@ -19,8 +19,9 @@
 //   traycore.exe [--log FILE] [--no-broadcast]
 //   traycore.exe --exit        close the running instance
 //
-//   On start it asks every running program to register its icons again
-//   ("TaskbarCreated"); --no-broadcast leaves that out.
+//   Right after logon it waits until Explorer's taskbar has been there for some
+//   seconds (see WaitForTaskbar). Then it asks every running program to register
+//   its icons again ("TaskbarCreated"); --no-broadcast leaves that out.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -85,6 +86,8 @@ static const wchar_t kNotifyClass[] = L"TrayNotifyWnd";
 static const wchar_t kBandClass[] = L"TrayCoreBand";
 static const wchar_t kBandProp[] = L"TaskbandHWND"; // window property of the taskbar: where ITaskbarList3 sends its calls
 enum { kTimerHousekeeping = 1, kTimerRebroadcast = 2 };
+static const ULONGLONG kExplorerAgeMs = 10000; // how old Explorer must be before our window of its taskbar's class may exist
+static const ULONGLONG kWaitMs = 60000;        // how long that is waited for at most: there may be no Explorer
 
 // ---------------------------------------------------------------------------
 // State
@@ -432,6 +435,41 @@ static HWND FindRealTray() {
     return g_realTray;
 }
 
+// Is Explorer's taskbar there, and has Explorer been running for a while?
+static bool TaskbarSettled() {
+    const HWND tray = FindRealTray();
+    DWORD pid = 0;
+    if (!tray || !GetWindowThreadProcessId(tray, &pid)) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    FILETIME created, exited, kernel, user, now;
+    const BOOL known = GetProcessTimes(proc, &created, &exited, &kernel, &user);
+    CloseHandle(proc);
+    GetSystemTimeAsFileTime(&now);
+    auto ms = [](const FILETIME& t) { return (((ULONGLONG)t.dwHighDateTime << 32) | t.dwLowDateTime) / 10000; };
+    return known && ms(now) >= ms(created) + kExplorerAgeMs;
+}
+
+// Waits for Explorer's taskbar. At a logon where our window of the same class was
+// there first, full screen windows did not cover the taskbar until the next logon,
+// as if Windows had taken ours for the taskbar. Programs that register their icons
+// meanwhile are asked again afterwards. Returns false when told to exit.
+static bool WaitForTaskbar() {
+    const ULONGLONG start = GetTickCount64();
+    bool settled;
+    while (!(settled = TaskbarSettled()) && GetTickCount64() - start < kWaitMs) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) return false;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    Log(L"waited %llu ms for Explorer's taskbar%s", GetTickCount64() - start, settled ? L"" : L", in vain");
+    return true;
+}
+
 static bool ForwardToRealTray(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
     HWND real = FindRealTray();
     if (!real) return false;
@@ -708,6 +746,7 @@ static LRESULT CALLBACK SpyProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // ---------------------------------------------------------------------------
 
 static LRESULT CALLBACK CommandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!g_data && msg >= TC_SUBSCRIBE && msg <= TC_RELOAD) return 0; // still waiting for Explorer's taskbar
     switch (msg) {
     case TC_SUBSCRIBE: {
         const HWND who = (HWND)wp;
@@ -806,17 +845,6 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_msgChanged = RegisterWindowMessageW(TRAYCORE_CHANGED_MSG);
 
-    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TrayCoreData), TRAYCORE_MAPPING_NAME);
-    if (g_mapping) g_data = (TrayCoreData*)MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    g_tasksMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TrayCoreTasks),
-                                        TRAYCORE_TASKS_MAPPING_NAME);
-    if (g_tasksMapping) g_tasks = (TrayCoreTasks*)MapViewOfFile(g_tasksMapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    if (!g_data || !g_tasks) {
-        Log(L"cannot create the shared memory, error %lu", GetLastError());
-        cleanup();
-        return 2;
-    }
-
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.hInstance = inst;
     wc.lpfnWndProc = SpyProc;
@@ -832,13 +860,35 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
     wc.lpszClassName = kBandClass;
     RegisterClassExW(&wc);
 
-    // Both windows stay hidden. A TrayNotifyWnd child is there for programs that look for one.
+    // First the window that --exit closes, because the rest can take a while. Other
+    // programs see traycore once the shared memory names this window.
     g_cmd = CreateWindowExW(WS_EX_TOOLWINDOW, TRAYCORE_WINDOW_CLASS, L"Tray core", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                             inst, nullptr);
+    if (!g_cmd) {
+        cleanup();
+        return 2;
+    }
+    if (!WaitForTaskbar()) {
+        cleanup();
+        return 0;
+    }
+
+    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TrayCoreData), TRAYCORE_MAPPING_NAME);
+    if (g_mapping) g_data = (TrayCoreData*)MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    g_tasksMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TrayCoreTasks),
+                                        TRAYCORE_TASKS_MAPPING_NAME);
+    if (g_tasksMapping) g_tasks = (TrayCoreTasks*)MapViewOfFile(g_tasksMapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!g_data || !g_tasks) {
+        Log(L"cannot create the shared memory, error %lu", GetLastError());
+        cleanup();
+        return 2;
+    }
+
+    // The windows stay hidden. A TrayNotifyWnd child is there for programs that look for one.
     g_spy = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSpyClass, nullptr, WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0,
                             nullptr, nullptr, inst, nullptr);
     g_band = CreateWindowExW(0, kBandClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
-    if (!g_cmd || !g_spy || !g_band) {
+    if (!g_spy || !g_band) {
         cleanup();
         return 2;
     }

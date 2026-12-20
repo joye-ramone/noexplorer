@@ -176,9 +176,16 @@ Two programs:
    that class and keeps it first in the window order, so it is the one that
    gets found. It writes each icon into a block of shared memory and then
    forwards the message to Explorer's real taskbar, so Explorer stays in sync.
-2. **Start.** On start `traycore.exe` broadcasts the `TaskbarCreated` message.
-   Programs answer it by registering their icons again, which is how icons
-   that existed before it started are learned.
+2. **Start.** `traycore.exe` first waits until Explorer's taskbar is there and
+   Explorer has been running for 10 seconds, but a minute at most. Only right
+   after logon is there anything to wait for. Then it creates its window and
+   broadcasts the `TaskbarCreated` message. Programs answer it by registering
+   their icons again, which is how icons that existed before are learned.
+
+   It waits because at two logons where its window was there about as early as
+   Explorer's, full screen windows did not cover the taskbar, and restarting
+   Explorer did not help. Without `traycore` at logon this did not happen. The
+   likely reason, not proven: part of Windows took its window for the taskbar.
 3. **Clicking.** A tray icon is not a pointer into another program. It is four
    numbers: a window handle, a message number, an icon id and a version. A
    "click" means sending that message to that window with the mouse event in
@@ -269,8 +276,7 @@ rights are needed.
    ```
 
 2. Create the logon task for the recorder (once). A scheduled task is used
-   because it starts earlier than the Startup folder or the `Run` registry
-   key, and the recorder should be there before the other tray programs:
+   because it starts earlier than the Startup folder or the `Run` registry key:
 
    ```powershell
    $dir = 'C:\Tools\noexplorer'
@@ -349,6 +355,27 @@ foreach ($name in 'NotePop', 'TaskPop', 'TrayPop', 'VolPop') {
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings
 }
+```
+
+### NVIDIA's tray icon
+
+NVIDIA's display service adds its icon once, before `traycore` is ready, and does
+not answer the request to add it again. Restarting the service brings the icon
+in. [nvidiatask.ps1](traypop/nvidiatask.ps1) creates a task that does this after
+each logon, as soon as `traycore` records icons, and only when the icon is
+missing. Restarting a service needs administrator rights, so Windows asks once,
+for creating the task:
+
+```powershell
+Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$((Resolve-Path .\traypop\nvidiatask.ps1).Path)`""
+```
+
+(In a release zip the script is next to the programs.) After `traycore` was
+restarted by hand, `Start-ScheduledTask 'TrayCore NVIDIA'` does the same. To
+remove the task, run this as administrator:
+
+```powershell
+Unregister-ScheduledTask -TaskName 'TrayCore NVIDIA' -Confirm:$false
 ```
 
 ### Check
@@ -774,11 +801,11 @@ a held-down Tab and `hints=0` were not tried by a script.
 
 Not checked yet:
 
-- **A real logon.** Whether the task starts the recorder early enough to hear
-  every program register its icon. Programs that register earlier and do not
-  answer `TaskbarCreated` end up under "Not listed" (on this machine: Windows
-  Security) or are missing (NVIDIA). Restarting `traycore` by hand has the
-  same effect until the next logon.
+- **A real logon with the wait for Explorer's taskbar.** The wait itself was
+  checked with a stand-in for Explorer: starting before it, after it, without
+  it, and `--exit` while waiting. Programs that register before `traycore` is
+  ready and do not answer `TaskbarCreated` are missing; on this machine only
+  [NVIDIA](#nvidias-tray-icon).
 - **Programs running as administrator.** Windows restricts messages from a
   normal program to an elevated one, so clicks on their icons may not arrive.
 
@@ -798,9 +825,10 @@ Not checked yet:
 - At most 128 icons.
 - One recorder per logon session; it does not see other users' sessions.
 - An icon that existed before `traycore.exe` started is known only if its
-  program answers `TaskbarCreated`. This is why the recorder has to start
-  first. (An Explorer restart is not a problem: the records are kept, and an
-  icon is dropped only when its program's window is gone.)
+  program answers `TaskbarCreated`. At logon that is every program that is
+  faster than the [wait for the taskbar](#how-it-works). (An Explorer restart is
+  not a problem: the records are kept, and an icon is dropped only when its
+  program's window is gone.)
 
 ## Files
 

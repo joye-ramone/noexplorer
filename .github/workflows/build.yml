@@ -30,7 +30,7 @@ jobs:
           $dir = 'dist/noexplorer'
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item out/traycore.exe, out/traypop.exe, out/taskpop.exe, out/notepop.exe, out/volpop.exe, `
-                    traypop/traycore.h, notepop/notepop.h, `
+                    traypop/traycore.h, traypop/nvidiatask.ps1, notepop/notepop.h, `
                     filedlg/file-dialog-fixed-view.wh.cpp, `
                     README.md, LICENSE $dir
           New-Item -ItemType Directory -Force "$dir/licenses" | Out-Null
