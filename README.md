@@ -94,9 +94,11 @@ Ninja). No other dependencies.
 cmd /c ".\build.bat"
 ```
 
-This puts all programs into `out`: the five above and the two test programs,
-`traytest.exe` and `dlgtest.exe`. When Windhawk is installed it also checks the
-[file dialog mod](#test-program). The build workflow runs the same file. The
+This puts all programs into `out`: the five above and the test programs
+`traytest.exe`, `dlgtest.exe`, `taptest.exe` and `tapcore.exe` (a copy of
+`traycore.exe` with other names, for `taptest.exe`). When Windhawk is installed
+it also compiles both Windhawk mods, the [file dialog mod](#test-program) and
+[traycore-tap](#the-windhawk-mod-traycore-tap), as a check. The build workflow runs the same file. The
 work files are in `build`; both folders can be deleted at any time, but `out`
 also has the settings (`.ini`) of programs that were run from there. A program
 that is running *from `out`* cannot be replaced; close it first with `--exit`.
@@ -183,9 +185,26 @@ Two programs:
    their icons again, which is how icons that existed before are learned.
 
    It waits because at two logons where its window was there about as early as
-   Explorer's, full screen windows did not cover the taskbar, and restarting
-   Explorer did not help. Without `traycore` at logon this did not happen. The
-   likely reason, not proven: part of Windows took its window for the taskbar.
+   Explorer's, full screen windows did not cover the taskbar. Without
+   `traycore` at logon this did not happen. Restarting Explorer while
+   `traycore`'s window was there did the same: Windows still sent its "full
+   screen" message each time, but the taskbar stayed on top. Once broken, it
+   stayed broken after `traycore` was ended and Explorer restarted. But one
+   later restart did fix it without a new logon: Explorer was ended by force
+   (`Stop-Process`), which also made `ShellExperienceHost`,
+   `StartMenuExperienceHost` and `SearchHost` start anew with it (`ShellHost`
+   and `sihost` kept running from the logon), and `traycore` had no window of
+   that class then, because the [mod](#the-windhawk-mod-traycore-tap) was on.
+   Which of these made the difference, and which program keeps the wrong
+   state, is not known. If it happens again: note which of those programs
+   start anew with Explorer.
+
+   So when Explorer ends (`traycore` watches its process) or its taskbar is
+   made anew, `traycore` takes its window away at once, and puts it back the
+   same way as at logon: once the new taskbar has been there for 10 seconds,
+   or after a minute without one. Meanwhile programs register their icons with
+   Explorer only, and are asked again afterwards. The records stay, so the
+   list shows the old icons until then.
 3. **Clicking.** A tray icon is not a pointer into another program. It is four
    numbers: a window handle, a message number, an icon id and a version. A
    "click" means sending that message to that window with the mouse event in
@@ -195,6 +214,25 @@ Two programs:
    show a progress bar or a small overlay icon. `traycore.exe` records those
    too and passes them on to Explorer; `taskpop.exe` shows them. See
    [button extras](#taskbar-button-extras-what-was-found).
+5. **With the Windhawk mod.** The optional mod
+   [traycore-tap](#the-windhawk-mod-traycore-tap) runs inside Explorer and
+   watches Explorer's own taskbar window. It passes a copy of every icon message
+   and button call to `traycore.exe`, which records them as above. Then
+   `traycore.exe` has no `Shell_TrayWnd` window of its own: the messages go to
+   Explorer as if `traycore` were not there, and the waits of step 2 are not
+   needed. While the mod is switched on in Windhawk, `traycore` never makes its
+   own window, also not while the mod is not there yet: at logon, or while
+   Explorer restarts, it waits for the mod instead. Only when the mod is
+   switched off does `traycore` make its window again, the way it does after an
+   Explorer restart.
+
+```
+ any program                Explorer                         traycore.exe
+ Shell_NotifyIcon()  --->   its own taskbar window,     -->  records the icon,
+                            watched by traycore-tap,         as above
+                            which sends a copy (from
+                            a thread of its own)
+```
 
 ## Why it is done like this
 
@@ -203,7 +241,10 @@ get the icons all depend on Explorer's inside: reading its toolbar from another
 process (gone in Windows 11), injecting a DLL into Explorer, or UI Automation
 on the overflow window (which needs the taskbar and gives no clean way to
 click). Catching the messages at the source needs none of that and gives the
-exact data the program sent.
+exact data the program sent. Through Windhawk, code in Explorer became an
+option after all: Windhawk loads it, keeps it apart from Explorer's own code,
+and can switch it off at once. That is the [mod](#the-windhawk-mod-traycore-tap);
+`traycore`'s own window stays for when the mod is not there.
 
 **Messages are forwarded to Explorer.** Explorer keeps working as before. If
 the taskbar is shown again, its tray is complete, and anything Explorer does
@@ -378,6 +419,49 @@ remove the task, run this as administrator:
 Unregister-ScheduledTask -TaskName 'TrayCore NVIDIA' -Confirm:$false
 ```
 
+### The Windhawk mod traycore-tap
+
+Optional. [traycore-tap.wh.cpp](traypop/traycore-tap.wh.cpp) is a
+[Windhawk](https://windhawk.net) mod for Explorer only. It watches Explorer's
+own taskbar window and passes a copy of every tray icon message and taskbar
+button call to `traycore`, after Explorer has handled it. Explorer gets every
+message unchanged and never waits for `traycore`: the copies are sent from a
+thread of the mod's own, and when `traycore` does not take them, they are dropped
+and the whole list is sent again later. The mod also keeps a list of the icons
+Explorer has; `traycore` gets it when it starts. So with the mod:
+
+- `traycore` has no window of the taskbar's class. Nothing can confuse it with
+  Explorer's (see the full screen fault in [How it works](#how-it-works)).
+- The order in which things start no longer matters. `traycore` reads in
+  Windhawk's settings (`HKLM\SOFTWARE\Windhawk\Engine\Mods\local@traycore-tap`,
+  `Disabled` = 0) that the mod is switched on, and then waits for it as long as
+  it takes, without a window of its own. Whichever of the two comes second, the
+  mod sends its list. If the mod comes into an Explorer that was already
+  running, `traycore` asks programs to register their icons again, for the ones
+  the mod missed.
+- Icons registered before `traycore` started are known, as long as the mod was
+  loaded when they were registered. Windhawk loads it when Explorer starts.
+- Programs that ask where their icon is get Explorer's answer, not the place in
+  the list. `traypop` moves menus that open far away anyway.
+
+Without Windhawk, or with the mod switched off, `traycore` works on its own as
+before. To add it (Windhawk has no command to load a mod from a file):
+
+1. Open Windhawk and choose **Create a New Mod**.
+2. Replace everything in the editor with the contents of
+   `traypop\traycore-tap.wh.cpp`.
+3. Choose **Compile Mod** (Ctrl+B). The mod is loaded into the running Explorer
+   at once, and `traycore` drops its own window within a second.
+4. **Exit Editing Mode**. The mod is now in Windhawk's list as a local mod.
+
+`traycore`'s log (`--log FILE`) says "the Windhawk mod is there" when it uses
+the mod, "the Windhawk mod is switched on: waiting for it" while it waits, and
+"the Windhawk mod is gone" when the mod's window went. If the mod is switched on
+but Windhawk does not load it (Windhawk not running), nothing is recorded; the
+log says so after a minute. Switching the mod off brings `traycore`'s own window
+back. For
+the mod's own messages, enable logging for it in Windhawk.
+
 ### Check
 
 ```powershell
@@ -499,8 +583,15 @@ Cyrillic layout on. A second one dragged both lists by the title with the mouse 
 opened their menus. Not checked: other scalings than 100 %, a narrow monitor,
 and the row of icons (`view=bar`), where typing only moves the selection.
 
-A keyboard click moves the mouse pointer onto the icon, because many programs
-open their menu at the pointer, unless that click was seen not to need it.
+A keyboard click puts the mouse pointer on one fixed place, because many programs
+open their menu at the pointer, unless that click was seen not to need it. The
+place is the same for every icon, a little above and left of the middle of the
+monitor the list is on. The list is gone by then, so the row's place would mean
+nothing, and this way all menus open in the same spot: most open downwards and to
+the right, so they end up around the middle. The click names that place as well,
+for programs that go by it and not by the pointer. (The always visible bar still
+clicks on the icon itself, and so does the mouse in the list.)
+
 `traypop` learns this per icon and per kind of click: when nothing the click
 opens is at the pointer, the click is marked under `[pointer]` in
 `traypop.ini` (`pangpa.exe#132#0=0`) and leaves the pointer alone from then
@@ -541,10 +632,10 @@ is moved within about 15 ms): a standard menu, or a borderless popup that
 is not too big.
 
 - Whatever opens at the click (within about 100 px) is left there: a menu at
-  the pointer, standard or home-made (ShareX's opens 39 px below it), or a
-  panel at its icon.
-- A standard menu that opened far from the click is moved so that a corner is
-  at the click, inside the monitor, as if it had opened at the pointer.
+  the pointer, standard or home-made (ShareX's opens 39 px below it).
+- A standard menu that opened far from the click, also one at its icon's row, is
+  moved so that a corner is at the click, inside the monitor, as if it had opened
+  at the pointer.
 - A panel (any other caught popup) that opened far away is moved to the middle
   of the monitor the list was on, where the list was. An always-on-top popup
   counts as a panel even when its style has title bar bits: GlobalProtect's
@@ -556,9 +647,11 @@ menu was centred and its Capture submenu was moved on top of it.) Each window
 is moved once; if the program moves it again, it is left there.
 The log (`--log`) names every window caught and what happened to it.
 GlobalProtect's and OneDrive's panels now open in the middle of the monitor
-and stay there (OneDrive then keeps that place by itself). A test icon whose
-menu opens at the bottom right of the main monitor had it moved next to the
-click, and a menu that opens at the pointer was left alone. Explorer's
+and stay there (OneDrive then keeps that place by itself). Checked with five
+test icons, three times each and on both monitors: a menu at the pointer, at the
+place named in the click, at its icon's row and at the bottom right of the main
+monitor all opened with the corner on the same point, and a panel in the middle.
+Not checked: the fixed place with other scalings than 100 %. Explorer's
 Bluetooth icon opens a standard menu at the pointer (about 0.6 s after the
 click), which is left there. Not tried yet on a program running as
 administrator (Windows does not let `traypop` move its windows).
@@ -765,6 +858,31 @@ The test moves the mouse and sends the hotkey, so do not use the machine while
 it runs. Another window taking the keyboard in the middle makes single checks
 fail; run it again before trusting a failure.
 
+`taptest.exe` checks the [Windhawk mod](#the-windhawk-mod-traycore-tap) without
+Windhawk and without Explorer. It includes the mod file as it is, with small
+stand-ins for Windhawk and "Test" added to every name the mod uses, and plays
+Explorer: a hidden window of the class `Shell_TrayWndTest` gets the tray
+messages the way shell32 sends them. `tapcore.exe` is `traycore` built with
+other names (`TRAYCORE_TEST`), which takes the test program for Explorer. So it
+runs next to the real programs without meeting them, and needs no mouse or
+keyboard.
+
+```powershell
+.\out\taptest.exe
+```
+
+It checks: the list sent when `traycore` starts (icons by window and id and by
+GUID, with tip, picture, version, callback and program), changed, removed and
+new icons, progress and an overlay icon with its text, a `traycore` that hangs
+for 5 s while an icon changes 600 times (Explorer's thread must not wait;
+afterwards `traycore` must have the last state), `traycore` started again, and
+the mod gone for 4 s while it is switched on, as while Explorer restarts
+(`traycore` must make no window of its own, then use the mod again), `traycore`
+started before the mod while it is switched on, as at logon (the same), and the
+mod switched off (`traycore` makes its own window again). The test program
+plays Windhawk's setting too, in `HKCU\Software\noexplorer\TapTest`, which
+it deletes again.
+
 ## Status
 
 Checked with the automated test, in all four combinations of view (list / bar)
@@ -799,11 +917,30 @@ meanwhile, Tab goes over to `taskpop` and back with the keyboard
 following, and the key hints are drawn under both lists. The real keyboard,
 a held-down Tab and `hints=0` were not tried by a script.
 
+`taptest.exe` passes all 28 checks. While `traycore` hung, the longest a
+message to the fake taskbar took with the mod in it was under 2 ms.
+
 Not checked yet:
 
-- **A real logon with the wait for Explorer's taskbar.** The wait itself was
-  checked with a stand-in for Explorer: starting before it, after it, without
-  it, and `--exit` while waiting. Programs that register before `traycore` is
+- **The Windhawk mod from Explorer's start.** It was loaded into a running
+  Explorer (Windows 11 build 26300): `traycore` dropped its own window within a
+  second, kept its 13 icons, and a test program's icon (added, its tip changed,
+  removed) and progress bar with overlay icon and text all arrived through the
+  mod; Explorer answered the tip change in 0.33 ms. After an Explorer restart
+  the mod was there again at once, `traycore` made no window, and the same test
+  passed. Explorer's own icons (volume, Bluetooth) now arrive with their
+  callback message too, because Explorer registers them through its taskbar
+  window. Full screen, broken in that session by an earlier restart with
+  `traycore`'s own window there, worked again on both monitors after this
+  restart (see [How it works](#how-it-works) for what else was different).
+  Not tried yet: a logon with the mod.
+- **A real logon with the wait for Explorer's taskbar,** and a real restart of
+  Explorer. Both were checked with a stand-in for Explorer and a copy of
+  `traycore` with other names: starting before it, after it, without it, and
+  `--exit` while waiting. The stand-in killed and started again at once found no
+  window of `traycore`; it came back 3 s later (the copy waited 3 s, not 10).
+  Without a new stand-in it came back after the copy's limit. A stand-in that
+  starts after that limit still finds it, as before. Programs that register before `traycore` is
   ready and do not answer `TaskbarCreated` are missing; on this machine only
   [NVIDIA](#nvidias-tray-icon).
 - **Programs running as administrator.** Windows restricts messages from a
@@ -824,8 +961,9 @@ Not checked yet:
   Explorer, which shows them or not as it normally would.
 - At most 128 icons.
 - One recorder per logon session; it does not see other users' sessions.
-- An icon that existed before `traycore.exe` started is known only if its
-  program answers `TaskbarCreated`. At logon that is every program that is
+- Without the [Windhawk mod](#the-windhawk-mod-traycore-tap), an icon that
+  existed before `traycore.exe` started is known only if its program answers
+  `TaskbarCreated`. At logon that is every program that is
   faster than the [wait for the taskbar](#how-it-works). (An Explorer restart is
   not a problem: the records are kept, and an icon is dropped only when its
   program's window is gone.)
@@ -838,6 +976,8 @@ Not checked yet:
 | [traycore.cpp](traypop/traycore.cpp) | The recorder |
 | [traypop.cpp](traypop/traypop.cpp) | The list |
 | [traytest.cpp](traypop/traytest.cpp) | End-to-end test |
+| [traycore-tap.wh.cpp](traypop/traycore-tap.wh.cpp) | The Windhawk mod for Explorer |
+| [taptest.cpp](traypop/taptest.cpp) | Test of the mod, with `tapcore.exe` |
 
 The other parts are one source file each: [taskpop.cpp](taskpop/taskpop.cpp),
 [volpop.cpp](volpop/volpop.cpp), and [notepop.cpp](notepop/notepop.cpp) with
@@ -849,7 +989,8 @@ Shared by all parts:
 
 | File | |
 |---|---|
-| [build.bat](build.bat) | Finds Visual Studio, builds everything, checks the mod |
+| [build.bat](build.bat) | Finds Visual Studio, builds everything, checks the mods |
+| [checkmod.bat](common/checkmod.bat) | Compiles a Windhawk mod with Windhawk's compiler, as a check |
 | [CMakeLists.txt](CMakeLists.txt) | The programs, the compiler's options, the version |
 | [version.rc](common/version.rc) | Name, description and version in each program's Properties |
 | [version.h.in](common/version.h.in) | The version for the sources; CMake fills it in |
@@ -1388,7 +1529,7 @@ The first word is the dialog: `open`, `save`, `folder` (kinds 1 and 2), `old`,
 is where the dialog starts, `test.go=PATH` sends it to another folder after a
 second, `test.setmode=1` switches the view by hand after a second.
 
-`build.bat` also runs `filedlg\checkmod.bat`: it compiles the mod itself with
+`build.bat` also runs `common\checkmod.bat`: it compiles the mod itself with
 Windhawk's compiler, for 64-bit and 32-bit programs, as a check that Windhawk
 will accept it. Without Windhawk this step is skipped.
 
@@ -1432,7 +1573,7 @@ Not checked:
 |---|---|
 | [file-dialog-fixed-view.wh.cpp](filedlg/file-dialog-fixed-view.wh.cpp) | The mod |
 | [dlgtest.cpp](filedlg/dlgtest.cpp) | The test program |
-| [checkmod.bat](filedlg/checkmod.bat) | Compiles the mod with Windhawk's compiler, as a check |
+| [checkmod.bat](common/checkmod.bat) | Compiles the mod with Windhawk's compiler, as a check |
 
 # License
 

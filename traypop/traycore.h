@@ -70,9 +70,17 @@
 #pragma once
 #include <windows.h>
 
-#define TRAYCORE_WINDOW_CLASS L"TrayCore"               // class of traycore's command window
-#define TRAYCORE_MAPPING_NAME L"Local\\TrayCore.Data.1" // name of the shared memory
-#define TRAYCORE_CHANGED_MSG  L"TrayCore.Changed"       // registered message sent to subscribers
+// A copy built with TRAYCORE_TEST (tapcore.exe, for taptest.exe) uses other names
+// throughout, so it runs next to the real traycore without either one noticing.
+#ifdef TRAYCORE_TEST
+#define TRAYCORE_TEST_SUFFIX L"Test"
+#else
+#define TRAYCORE_TEST_SUFFIX L""
+#endif
+
+#define TRAYCORE_WINDOW_CLASS L"TrayCore" TRAYCORE_TEST_SUFFIX                  // class of traycore's command window
+#define TRAYCORE_MAPPING_NAME L"Local\\TrayCore" TRAYCORE_TEST_SUFFIX L".Data.1" // name of the shared memory
+#define TRAYCORE_CHANGED_MSG  L"TrayCore" TRAYCORE_TEST_SUFFIX L".Changed"       // registered message sent to subscribers
 #define TRAYCORE_MAGIC   0x43595254u                    // "TRYC"
 #define TRAYCORE_VERSION 1u
 #define TRAYCORE_SLOTS   128u
@@ -110,7 +118,7 @@ struct TrayCoreData {
     TrayCoreIcon icons[TRAYCORE_SLOTS];
 };
 
-#define TRAYCORE_TASKS_MAPPING_NAME L"Local\\TrayCore.Tasks.1" // name of the second block of shared memory
+#define TRAYCORE_TASKS_MAPPING_NAME L"Local\\TrayCore" TRAYCORE_TEST_SUFFIX L".Tasks.1" // name of the second block of shared memory
 #define TRAYCORE_TASKS_MAGIC 0x4B535443u                       // "CTSK"
 #define TRAYCORE_TASK_SLOTS  64u
 
@@ -163,12 +171,47 @@ struct TrayCoreTasks {
 //               They are forgotten once no subscriber is left, so subscribe first.
 // TC_RELOAD     Asks every running program to register its icons again.
 // WM_CLOSE      Ends traycore.
+//
+// THE WINDHAWK MOD "traycore-tap"
+//   Loaded into Explorer, the mod watches Explorer's own taskbar window and passes
+//   a copy of every tray icon message and taskbar button call to traycore. While
+//   its window exists, traycore has no window of the taskbar's class of its own.
+//   These are only for the mod (traypop/traycore-tap.wh.cpp keeps its own copy of
+//   these numbers, since Windhawk compiles the mod from one file):
+//
+// TRAYCORE_TAP_CLASS  class of the mod's message-only window in Explorer
+// TC_TAPREADY         mod -> traycore, posted: wParam = the mod's window. It has just started.
+// TAP_HELLO           traycore -> mod, posted to the mod's window: wParam = traycore's
+//                     command window. Send everything Explorer has now, then what changes.
+// WM_COPYDATA to traycore's command window, wParam = the mod's window:
+//   dwData TRAYCORE_TAP_TRAY  lpData = TrayCoreTapTray followed by the bytes Explorer got
+//                             (the WM_COPYDATA of Shell_NotifyIcon, "dwData 1"). The icon
+//                             handle in it belongs to the mod and lives for the call.
+//   dwData TRAYCORE_TAP_BAND  lpData = TrayCoreTapBand: one taskbar button call.
 #define TC_SUBSCRIBE (WM_APP + 1)
 #define TC_CLICK     (WM_APP + 2)
 #define TC_EVENT     (WM_APP + 3)
 #define TC_SETRECT   (WM_APP + 4)
 #define TC_SETSIZE   (WM_APP + 5)
 #define TC_RELOAD    (WM_APP + 6)
+#define TC_TAPREADY  (WM_APP + 7)
+
+#define TRAYCORE_TAP_CLASS L"TrayCoreTap" TRAYCORE_TEST_SUFFIX
+#define TAP_HELLO          (WM_APP + 1)
+#define TRAYCORE_TAP_TRAY  0x54415031u
+#define TRAYCORE_TAP_BAND  0x54415032u
+
+struct TrayCoreTapTray {
+    UINT32 explorerResult; // what Explorer returned for this message
+    UINT32 replay;         // 1: part of the list sent after TAP_HELLO, not a new message
+};
+
+struct TrayCoreTapBand {
+    UINT32 msg;      // the call's message number (traycore.cpp: kBandProgressValue ...)
+    UINT32 hwnd;     // the program's window (the call's wParam)
+    UINT64 value;    // the call's lParam; for the overlay icon an icon handle of the mod's, alive for the call
+    WCHAR text[64];  // the overlay text, already read
+};
 
 #define TC_CLICK_LEFT   0
 #define TC_CLICK_RIGHT  1

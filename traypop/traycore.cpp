@@ -11,6 +11,14 @@
 //   bars, overlay icons). Those calls are recorded and passed on too; see
 //   "Taskbar button extras" below.
 //
+//   With the Windhawk mod traycore-tap.wh.cpp loaded into Explorer, none of this
+//   window is needed: the mod watches Explorer's own taskbar window and passes a
+//   copy of each of these messages to the command window (see "The Windhawk mod"
+//   below). Then traycore has no window of the taskbar's class at all, and uses
+//   it again only when the mod is switched off in Windhawk (or Windhawk is not
+//   there). While the mod is switched on but not running yet (logon, Explorer
+//   restarting), traycore waits for it and never makes its own window.
+//
 //   It shows nothing and has no settings. It is meant to start at logon and run
 //   until logoff, so that the records are complete; programs that display the
 //   icons (traypop.exe) can come and go.
@@ -21,7 +29,9 @@
 //
 //   Right after logon it waits until Explorer's taskbar has been there for some
 //   seconds (see WaitForTaskbar). Then it asks every running program to register
-//   its icons again ("TaskbarCreated"); --no-broadcast leaves that out.
+//   its icons again ("TaskbarCreated"); --no-broadcast leaves that out. When
+//   Explorer ends or restarts later, its window of the taskbar's class is taken
+//   away until the new taskbar has settled the same way (see StepAside).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -39,6 +49,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 // ---------------------------------------------------------------------------
 // Wire format of the WM_COPYDATA payloads sent by shell32. Handles are always
@@ -81,13 +92,27 @@ struct WireIconIdentifier { // COPYDATASTRUCT::dwData == 3 (Shell_NotifyIconGetR
 };
 
 static const DWORD kTraySignature = 0x34753423;
-static const wchar_t kSpyClass[] = L"Shell_TrayWnd";
-static const wchar_t kNotifyClass[] = L"TrayNotifyWnd";
-static const wchar_t kBandClass[] = L"TrayCoreBand";
-static const wchar_t kBandProp[] = L"TaskbandHWND"; // window property of the taskbar: where ITaskbarList3 sends its calls
-enum { kTimerHousekeeping = 1, kTimerRebroadcast = 2 };
+static const wchar_t kSpyClass[] = L"Shell_TrayWnd" TRAYCORE_TEST_SUFFIX;
+static const wchar_t kNotifyClass[] = L"TrayNotifyWnd" TRAYCORE_TEST_SUFFIX;
+static const wchar_t kBandClass[] = L"TrayCoreBand" TRAYCORE_TEST_SUFFIX;
+static const wchar_t kBandProp[] = L"TaskbandHWND" TRAYCORE_TEST_SUFFIX; // window property of the taskbar: where ITaskbarList3 sends its calls
+enum { kTimerHousekeeping = 1 };
+static const UINT kMsgExplorerEnded = WM_APP + 100; // from a thread pool thread: Explorer's process has ended
+#ifndef TRAYCORE_TEST
+static const wchar_t kExplorerExe[] = L"explorer.exe";
 static const ULONGLONG kExplorerAgeMs = 10000; // how old Explorer must be before our window of its taskbar's class may exist
 static const ULONGLONG kWaitMs = 60000;        // how long that is waited for at most: there may be no Explorer
+// Windhawk keeps each mod it has under this key, with Disabled = 0 while it is switched on.
+static const HKEY kModRoot = HKEY_LOCAL_MACHINE;
+static const wchar_t* const kModKeys[] = {L"SOFTWARE\\Windhawk\\Engine\\Mods\\local@traycore-tap",
+                                          L"SOFTWARE\\Windhawk\\Engine\\Mods\\traycore-tap"};
+#else // taptest.exe plays Explorer, and Windhawk's key
+static const wchar_t kExplorerExe[] = L"taptest.exe";
+static const ULONGLONG kExplorerAgeMs = 2000;
+static const ULONGLONG kWaitMs = 10000;
+static const HKEY kModRoot = HKEY_CURRENT_USER;
+static const wchar_t* const kModKeys[] = {L"Software\\noexplorer\\TapTest\\Mods\\local@traycore-tap"};
+#endif
 
 // ---------------------------------------------------------------------------
 // State
@@ -110,6 +135,11 @@ static UINT g_order;              // registration counter
 static UINT g_msgTaskbarCreated, g_msgChanged;
 static HWND g_realTray;      // Explorer's taskbar window, cached by FindRealTray()
 static HWND g_announcedTray; // the Explorer taskbar we last asked programs to re-register for
+static ULONGLONG g_asideSince; // our taskbar window is taken away (StepAside) since then; 0 = it is there
+static HANDLE g_explorer, g_explorerWait; // Explorer's process, and the wait for its end
+static HINSTANCE g_inst;
+static HWND g_tap;             // the mod's window in Explorer, while it is there
+static bool g_waitingForMod;   // no window of ours and no mod, but the mod is switched on: waiting for it
 static bool g_broadcast = true;
 static FILE* g_log;
 
@@ -411,7 +441,7 @@ static bool IsExplorerWindow(HWND h) {
     bool isExplorer = false;
     if (QueryFullProcessImageNameW(proc, 0, path, &len)) {
         const wchar_t* slash = wcsrchr(path, L'\\');
-        isExplorer = _wcsicmp(slash ? slash + 1 : path, L"explorer.exe") == 0;
+        isExplorer = _wcsicmp(slash ? slash + 1 : path, kExplorerExe) == 0;
     }
     CloseHandle(proc);
     return isExplorer;
@@ -436,6 +466,21 @@ static HWND FindRealTray() {
 }
 
 // Is Explorer's taskbar there, and has Explorer been running for a while?
+// The Windhawk mod's window in Explorer (see "The Windhawk mod" below).
+static HWND FindTap() { return FindWindowExW(HWND_MESSAGE, nullptr, TRAYCORE_TAP_CLASS, nullptr); }
+
+// The mod is switched on in Windhawk, so it comes with Explorer: then our own
+// window is never made, not even while the mod is not there yet.
+static bool ModSwitchedOn() {
+    for (const wchar_t* key : kModKeys) {
+        DWORD disabled = 1, size = sizeof(disabled);
+        if (RegGetValueW(kModRoot, key, L"Disabled", RRF_RT_REG_DWORD, nullptr, &disabled, &size) == ERROR_SUCCESS &&
+            disabled == 0)
+            return true;
+    }
+    return false;
+}
+
 static bool TaskbarSettled() {
     const HWND tray = FindRealTray();
     DWORD pid = 0;
@@ -450,14 +495,42 @@ static bool TaskbarSettled() {
     return known && ms(now) >= ms(created) + kExplorerAgeMs;
 }
 
-// Waits for Explorer's taskbar. At a logon where our window of the same class was
-// there first, full screen windows did not cover the taskbar until the next logon,
-// as if Windows had taken ours for the taskbar. Programs that register their icons
-// meanwhile are asked again afterwards. Returns false when told to exit.
+// Waits for the Windhawk mod while it is switched on, however long that takes.
+// Otherwise waits for Explorer's taskbar: at a logon where our window of the same
+// class was there first, full screen windows no longer covered the taskbar
+// (StepAside does the same when Explorer restarts). Programs that
+// register their icons meanwhile are asked again afterwards. Returns false when
+// told to exit.
 static bool WaitForTaskbar() {
     const ULONGLONG start = GetTickCount64();
-    bool settled;
-    while (!(settled = TaskbarSettled()) && GetTickCount64() - start < kWaitMs) {
+    ULONGLONG since = start; // the minute for the taskbar counts from here: not while the mod is switched on
+    ULONGLONG checked = 0;
+    bool modOn = false, warned = false;
+    const wchar_t* got = nullptr;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - checked >= 1000 || !checked) {
+            checked = now;
+            const bool was = modOn;
+            modOn = ModSwitchedOn();
+            if (modOn != was) Log(modOn ? L"the Windhawk mod is switched on: waiting for it" : L"the Windhawk mod is switched off");
+        }
+        if (FindTap()) {
+            got = L"the Windhawk mod";
+            break;
+        }
+        if (modOn) {
+            since = now;
+            if (!warned && now - start >= kWaitMs) {
+                Log(L"the Windhawk mod is switched on but has not come for %llu s: nothing is recorded until it does", (now - start) / 1000);
+                warned = true;
+            }
+        } else if (TaskbarSettled()) {
+            got = L"Explorer's taskbar";
+            break;
+        } else if (now - since >= kWaitMs) {
+            break;
+        }
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
@@ -466,7 +539,7 @@ static bool WaitForTaskbar() {
             DispatchMessageW(&m);
         }
     }
-    Log(L"waited %llu ms for Explorer's taskbar%s", GetTickCount64() - start, settled ? L"" : L", in vain");
+    Log(L"waited %llu ms for %s", GetTickCount64() - start, got ? got : L"Explorer's taskbar, in vain");
     return true;
 }
 
@@ -518,7 +591,8 @@ static void ReadSharedText(LPARAM block, WCHAR* to, int capacity) {
 
 // Records one of the known calls. A record lives while its window has a
 // progress state or an overlay icon.
-static void RecordTaskCall(UINT msg, HWND hwnd, LPARAM lp) {
+// givenText: the overlay text read already (from the mod), instead of lp.
+static void RecordTaskCall(UINT msg, HWND hwnd, LPARAM lp, const WCHAR* givenText = nullptr) {
     const UINT32 wire = (UINT32)(ULONG_PTR)hwnd;
     TrayCoreTask* task = nullptr;
     TrayCoreTask* unused = nullptr;
@@ -537,7 +611,10 @@ static void RecordTaskCall(UINT msg, HWND hwnd, LPARAM lp) {
     HICON icon = nullptr;
     WCHAR text[ARRAYSIZE(task->overlayText)] = L"";
     if (msg == kBandOverlayIcon && lp) icon = CopyIcon((HICON)lp);
-    if (msg == kBandOverlayText) ReadSharedText(lp, text, ARRAYSIZE(text));
+    if (msg == kBandOverlayText) {
+        if (givenText) lstrcpynW(text, givenText, ARRAYSIZE(text));
+        else ReadSharedText(lp, text, ARRAYSIZE(text));
+    }
 
     BeginTaskWrite();
     if (!task) {
@@ -627,7 +704,7 @@ static LRESULT CALLBACK BandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static void KeepSpyFirst() {
-    if (FindWindowW(kSpyClass, nullptr) != g_spy)
+    if (g_spy && FindWindowW(kSpyClass, nullptr) != g_spy)
         SetWindowPos(g_spy, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -641,6 +718,7 @@ static void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, D
 // Programs that ask "where is the taskbar" find the spy window. Give it the place
 // where the icons are displayed, or Explorer's taskbar when nobody displays them.
 static void PlaceSpy() {
+    if (!g_spy) return;
     RECT want = {};
     if (HaveSubscribers() && g_displaySize.cx > 0) {
         for (UINT i = 0; i < TRAYCORE_SLOTS; ++i) {
@@ -668,21 +746,81 @@ static void BroadcastTaskbarCreated() {
     Log(L"broadcast TaskbarCreated");
 }
 
-// Explorer started after us, or restarted: its new taskbar window sits in front of
-// ours and programs register with it directly. Get back in front, then ask them to
-// register once more. Going by the window itself (not by who sent "TaskbarCreated"
-// or when) means our own broadcast, or another tool's, never triggers this.
+// Our window of the taskbar's class. The windows stay hidden. A TrayNotifyWnd
+// child is there for programs that look for one.
+static bool CreateSpy() {
+    g_spy = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSpyClass, nullptr, WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0,
+                            nullptr, nullptr, g_inst, nullptr);
+    if (!g_spy) return false;
+    CreateWindowExW(0, kNotifyClass, nullptr, WS_CHILD, 0, 0, 0, 0, g_spy, nullptr, g_inst, nullptr);
+    SetPropW(g_spy, kBandProp, g_band); // from here on programs' taskbar button calls come to g_band
+    KeepSpyFirst();
+    PlaceSpy();
+    return true;
+}
+
+static void DestroySpy() {
+    if (!g_spy) return;
+    RemovePropW(g_spy, kBandProp); // programs' taskbar button calls go to Explorer again
+    DestroyWindow(g_spy);
+    g_spy = nullptr;
+}
+
+static void StopWatchingExplorer() {
+    if (g_explorerWait) UnregisterWaitEx(g_explorerWait, INVALID_HANDLE_VALUE); // waits for a callback that runs
+    if (g_explorer) CloseHandle(g_explorer);
+    g_explorerWait = g_explorer = nullptr;
+}
+
+// Tells the command window as soon as the process of this taskbar ends, so that
+// our window is gone before the next Explorer starts (the timer could be late).
+static void WatchExplorer(HWND tray) {
+    StopWatchingExplorer();
+    DWORD pid = 0;
+    if (!tray || !GetWindowThreadProcessId(tray, &pid)) return;
+    g_explorer = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!g_explorer) return;
+    if (!RegisterWaitForSingleObject(
+            &g_explorerWait, g_explorer, [](void* cmd, BOOLEAN) { PostMessageW((HWND)cmd, kMsgExplorerEnded, 0, 0); }, g_cmd,
+            INFINITE, WT_EXECUTEONLYONCE))
+        g_explorerWait = nullptr;
+}
+
+// Explorer ended, or its taskbar was made anew: our window goes, so that the next
+// taskbar starts without a window of its class in front of it. When Explorer
+// started while ours was there (at logon, or when it was restarted), full screen
+// windows no longer covered the taskbar, also after a restart with traycore ended;
+// what fixed it once without a logon is not clear (README, "How it works"). Meanwhile the icons go to Explorer
+// only; the records stay, and once the taskbar has settled (TaskbarSettled) our
+// window comes back and programs are asked to register their icons again.
+static void StepAside(const wchar_t* why) {
+    if (!g_spy) return;
+    DestroySpy();
+    StopWatchingExplorer();
+    g_asideSince = GetTickCount64();
+    Log(L"%s: our taskbar window is taken away until the next taskbar has settled", why);
+}
+
+static void ComeBack() {
+    if (!CreateSpy()) {
+        Log(L"cannot make our taskbar window again, error %lu", GetLastError());
+        return; // tried again by the timer
+    }
+    Log(L"our taskbar window is back after %llu ms", GetTickCount64() - g_asideSince);
+    g_asideSince = 0;
+    g_announcedTray = FindRealTray();
+    WatchExplorer(g_announcedTray);
+    if (g_broadcast) BroadcastTaskbarCreated(); // the icons registered with Explorer meanwhile
+}
+
+// A new Explorer taskbar, or none: our window steps aside. Going by the window
+// itself (not by who sent "TaskbarCreated" or when) means our own broadcast, or
+// another tool's, never triggers this.
 static void CheckRealTray() {
     const HWND now = FindRealTray();
     if (now == g_announcedTray) return;
     g_announcedTray = now;
-    if (!now) {
-        Log(L"Explorer's taskbar is gone");
-        return;
-    }
-    Log(L"new Explorer taskbar %p", now);
-    KeepSpyFirst();
-    SetTimer(g_cmd, kTimerRebroadcast, 1500, nullptr);
+    StepAside(now ? L"new Explorer taskbar" : L"Explorer's taskbar is gone");
 }
 
 static LRESULT OnCopyData(WPARAM wp, LPARAM lp) {
@@ -723,12 +861,67 @@ static LRESULT OnCopyData(WPARAM wp, LPARAM lp) {
     return fwd;
 }
 
+// ---------------------------------------------------------------------------
+// The Windhawk mod
+// ---------------------------------------------------------------------------
+// traycore-tap.wh.cpp runs inside Explorer and sees what Explorer's own taskbar
+// window gets. traycore.h describes the messages. When the mod appears, our
+// window of the taskbar's class goes and the mod sends its list of the icons
+// Explorer has; when it is gone, ours comes back the way it does after an
+// Explorer restart (TaskbarSettled).
+
+static void CheckTap() {
+    const HWND tap = FindTap();
+    if (tap == g_tap) return;
+    g_tap = tap;
+    if (tap) {
+        DestroySpy();
+        g_asideSince = 0;
+        g_waitingForMod = false;
+        PostMessageW(tap, TAP_HELLO, (WPARAM)g_cmd, 0);
+        Log(L"the Windhawk mod is there (%p): no taskbar window of our own, the mod sends the icons", tap);
+        // A mod that came into an Explorer that was already running missed the icons
+        // registered before it. (A new Explorer asks for them itself.)
+        if (g_broadcast && TaskbarSettled()) BroadcastTaskbarCreated();
+    } else {
+        g_asideSince = GetTickCount64();
+        Log(L"the Windhawk mod is gone");
+    }
+}
+
+static LRESULT OnTapData(WPARAM wp, LPARAM lp) {
+    const COPYDATASTRUCT* cds = (const COPYDATASTRUCT*)lp;
+    if (!cds || !cds->lpData || !g_data || !g_tap || (HWND)wp != g_tap) return 0;
+    if (cds->dwData == TRAYCORE_TAP_TRAY && cds->cbData >= sizeof(TrayCoreTapTray) + sizeof(DWORD) * 2 + 24) {
+        TrayCoreTapTray head;
+        memcpy(&head, cds->lpData, sizeof(head));
+        WireTrayData data = {};
+        memcpy(&data, (const BYTE*)cds->lpData + sizeof(head), std::min<size_t>(cds->cbData - sizeof(head), sizeof(data)));
+        if (data.dwSignature != kTraySignature) return 0;
+        const BOOL ours = OnTrayMessage(data.dwMessage, data.nid, head.explorerResult != 0);
+        WCHAR tip[128];
+        CopyBounded(tip, data.nid.szTip);
+        Log(L"%s NIM %u hwnd=%08X id=%u flags=%04X ver=%u tip=\"%s\" -> ours=%d explorer=%u", head.replay ? L"tap list" : L"tap",
+            data.dwMessage, data.nid.hWnd, data.nid.uID, data.nid.uFlags, data.nid.uVersion, tip, ours, head.explorerResult);
+        return ours;
+    }
+    if (cds->dwData == TRAYCORE_TAP_BAND && cds->cbData >= sizeof(TrayCoreTapBand)) {
+        TrayCoreTapBand call;
+        memcpy(&call, cds->lpData, sizeof(call));
+        call.text[ARRAYSIZE(call.text) - 1] = 0;
+        RecordTaskCall(call.msg, HandleFromWire(call.hwnd), (LPARAM)call.value, call.text);
+        return 1;
+    }
+    return 0;
+}
+
 static LRESULT CALLBACK SpyProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_COPYDATA) return OnCopyData(wp, lp);
     if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
         // Explorer announces a new taskbar this way. Our own broadcast arrives here
         // as well; CheckRealTray() only reacts when the taskbar window really changed.
-        CheckRealTray();
+        // Not from here: it can take this window away.
+        PostMessageW(g_cmd, kMsgExplorerEnded, 0, 0);
         return 0;
     }
     // Programs also talk to the taskbar with private messages (for example
@@ -775,17 +968,34 @@ static LRESULT CALLBACK CommandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         BroadcastTaskbarCreated();
         return 1;
 
+    case kMsgExplorerEnded: // or a new taskbar was announced
+        CheckRealTray();
+        return 0;
+    case TC_TAPREADY:
+        if (g_data) CheckTap(); // while still waiting at the start, Run() finds the mod itself
+        return 1;
+    case WM_COPYDATA:
+        return OnTapData(wp, lp);
+
     case WM_TIMER:
         if (wp == kTimerHousekeeping) {
             PruneDeadIcons();
             PruneDeadTasks();
-            CheckRealTray();
-            KeepSpyFirst();
-            PlaceSpy();
-        } else if (wp == kTimerRebroadcast) {
-            KillTimer(hwnd, kTimerRebroadcast);
-            KeepSpyFirst();
-            if (g_broadcast) BroadcastTaskbarCreated();
+            CheckTap();
+            if (g_tap) {
+                // The mod listens in Explorer: nothing of ours to keep in place.
+            } else if (g_spy) {
+                CheckRealTray();
+                KeepSpyFirst();
+                PlaceSpy();
+            } else if (ModSwitchedOn()) {
+                g_asideSince = GetTickCount64(); // the minute below counts from when it is switched off
+                if (!g_waitingForMod) Log(L"the Windhawk mod is switched on: waiting for it, with no taskbar window of our own");
+                g_waitingForMod = true;
+            } else if (TaskbarSettled() || GetTickCount64() - g_asideSince >= kWaitMs) {
+                g_waitingForMod = false;
+                ComeBack(); // without a taskbar after a minute too: then ours is the only one
+            }
         }
         return 0;
     case WM_CLOSE:
@@ -805,6 +1015,7 @@ static LRESULT CALLBACK CommandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // Creates the shared records and the windows, and runs until asked to close.
 // Everything acquired here is released again on every way out.
 static int Run(HINSTANCE inst, const std::wstring& logPath) {
+    g_inst = inst;
     HWINEVENTHOOK hookForeground = nullptr, hookReorder = nullptr;
     auto cleanup = [&] {
         if (hookForeground) UnhookWinEvent(hookForeground);
@@ -820,6 +1031,7 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
             UnmapViewOfFile(g_data);
         }
         if (g_mapping) CloseHandle(g_mapping);
+        StopWatchingExplorer();
         if (g_spy) RemovePropW(g_spy, kBandProp); // from here on programs' taskbar button calls fail, as with no taskbar
         if (g_tasks) {
             BeginTaskWrite();
@@ -884,15 +1096,13 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
         return 2;
     }
 
-    // The windows stay hidden. A TrayNotifyWnd child is there for programs that look for one.
-    g_spy = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kSpyClass, nullptr, WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0,
-                            nullptr, nullptr, inst, nullptr);
     g_band = CreateWindowExW(0, kBandClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
-    if (!g_spy || !g_band) {
+    // With the mod there, or switched on and on its way, no window of the taskbar's class of our own.
+    g_tap = FindTap();
+    if (!g_band || (!g_tap && !ModSwitchedOn() && !CreateSpy())) {
         cleanup();
         return 2;
     }
-    CreateWindowExW(0, kNotifyClass, nullptr, WS_CHILD, 0, 0, 0, 0, g_spy, nullptr, inst, nullptr);
 
     // The same start for the taskbar button extras; a reader may hold icon handles
     // of an earlier run, which are gone with that run.
@@ -922,17 +1132,21 @@ static int Run(HINSTANCE inst, const std::wstring& logPath) {
     g_data->corePid = GetCurrentProcessId();
     InterlockedIncrement(&g_data->sequence);
 
-    SetPropW(g_spy, kBandProp, g_band); // from here on programs' taskbar button calls come to g_band
-    KeepSpyFirst();
     g_announcedTray = FindRealTray(); // the broadcast below covers the taskbar that exists now
-    PlaceSpy();
+    WatchExplorer(g_announcedTray);
     SetTimer(g_cmd, kTimerHousekeeping, 500, nullptr);
     const DWORD hookFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, hookFlags);
     hookReorder = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, OnWinEvent, 0, 0, hookFlags);
     Log(L"started spy=%p commands=%p band=%p realTray=%p realBand=%p", g_spy, g_cmd, g_band, g_announcedTray, RealBand());
 
-    if (g_broadcast) BroadcastTaskbarCreated();
+    if (g_tap) {
+        PostMessageW(g_tap, TAP_HELLO, (WPARAM)g_cmd, 0); // the mod sends what Explorer has
+        Log(L"the Windhawk mod is there (%p): no taskbar window of our own, the mod sends the icons", g_tap);
+        if (g_broadcast && TaskbarSettled()) BroadcastTaskbarCreated(); // what the mod may have missed
+    } else if (g_spy && g_broadcast) { // (waiting for the mod: it asks when the mod comes)
+        BroadcastTaskbarCreated();
+    }
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -966,7 +1180,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     // One instance. An instance that was just told to exit may still be on its way
     // out, so give it a moment before concluding that one is running.
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\TrayCore.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\TrayCore" TRAYCORE_TEST_SUFFIX L".SingleInstance");
     if (!mutex) return 1;
     const DWORD wait = WaitForSingleObject(mutex, 2000);
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {

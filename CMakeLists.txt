@@ -81,3 +81,7 @@ target_include_directories(notepop PRIVATE third_party)
 # Test programs, not part of a release. Both are run by hand: they need a desktop.
 noexplorer_program(traytest CONSOLE traypop/traytest.cpp)
 noexplorer_program(dlgtest  CONSOLE filedlg/dlgtest.cpp)
+# The Windhawk mod traycore-tap, run against a copy of traycore with other names.
+noexplorer_program(tapcore  WIN32   traypop/traycore.cpp)
+noexplorer_program(taptest  CONSOLE traypop/taptest.cpp)
+target_compile_definitions(tapcore PRIVATE TRAYCORE_TEST)

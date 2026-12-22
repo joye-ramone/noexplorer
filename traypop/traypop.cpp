@@ -24,11 +24,13 @@
 //   The bar stays hidden. The hotkey opens it in the middle of the monitor of
 //   the active window, with the keyboard. Esc, or the hotkey again, closes it,
 //   gives the keyboard back, and puts the mouse pointer back where it was
-//   before the bar opened (a keyboard click moves the pointer onto the icon),
-//   unless the user has moved the mouse meanwhile: then the pointer is theirs.
+//   before the bar opened, unless the user has moved the mouse meanwhile: then
+//   the pointer is theirs.
 //   A keyboard click (Enter, Shift+Enter, Ctrl+Enter, the Menu key) closes the
 //   bar a moment later, once the clicked program has taken the keyboard. The
-//   mouse pointer stays where the click put it, next to the menu. If that
+//   click puts the mouse pointer on one fixed place, a little above and left of
+//   the middle of the bar's monitor, whichever icon it is for: most menus open at
+//   the pointer, so they all open there. The pointer stays there. If that
 //   program shows a menu, the keyboard goes back to the window from before the
 //   bar when the menu closes; a window the click opened keeps the keyboard.
 //   After a mouse click that opens the icon's menu the bar stays open, and
@@ -36,10 +38,10 @@
 //   (or any other window getting the keyboard) closes the bar by itself.
 //   The first menu or panel that a keyboard click opens far from the click
 //   (programs place them by the hidden taskbar, or by a place of their own) is
-//   moved: a standard menu next to the icon's place in the bar, as if it had
-//   opened at the pointer, anything else (a panel) to the middle of the
-//   monitor. What opens at the click, and what opens after the first (a
-//   submenu), stays where its program puts it.
+//   moved: a standard menu to that fixed place, as if it had opened at the
+//   pointer, anything else (a panel) to the middle of the monitor. What opens at
+//   the click, and what opens after the first (a submenu), stays where its
+//   program puts it.
 //   Tab closes the list and opens taskpop's list of windows in its place, when
 //   taskpop.exe is running (without it Tab selects the next icon).
 //   Letters and digits typed into the list find an icon by its title or program:
@@ -1025,13 +1027,8 @@ static void OnHoverTimer() {
     g_popupOpen = true;
 }
 
-static void ForwardButton(UINT msg, POINT clientPt) {
-    const int index = HitTest(clientPt);
-    if (index < 0) return;
-    const TrayIcon ic = g_icons[index]; // copy: the list may change while we notify
-    POINT screenPt = clientPt;
-    ClientToScreen(g_bar, &screenPt);
-
+static void SendButton(const TrayIcon& icon, UINT msg, POINT screenPt) {
+    const TrayIcon ic = icon; // copy: the list may change while we notify
     // Let the owner take the foreground; without this its popup menu would not
     // close when the user clicks elsewhere.
     const BOOL allowed = ic.pid ? AllowSetForegroundWindow(ic.pid) : FALSE;
@@ -1040,6 +1037,15 @@ static void ForwardButton(UINT msg, POINT clientPt) {
         ic.tip.c_str(), allowed);
 
     NotifyIcon(ic, msg, screenPt);
+}
+
+// A mouse button on the bar itself.
+static void ForwardButton(UINT msg, POINT clientPt) {
+    const int index = HitTest(clientPt);
+    if (index < 0) return;
+    POINT screenPt = clientPt;
+    ClientToScreen(g_bar, &screenPt);
+    SendButton(g_icons[index], msg, screenPt);
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,7 +1329,7 @@ static void HidePopup(bool afterClick = false) {
     UndoHideAtOnce();
     if (!afterClick) SetBusy(false, L"the list closed");
     if (afterClick) {
-        Log(L"popup: closed after a keyboard click, foreground=%p, pointer stays at the icon", GetForegroundWindow());
+        Log(L"popup: closed after a keyboard click, foreground=%p, pointer stays", GetForegroundWindow());
         g_cursorMoved = false;
         g_userMoved = false;
         SetTimer(g_bar, kTimerAfterClick, 200, nullptr);
@@ -1428,7 +1434,7 @@ static std::wstring g_keyClickExe;     // program of its icon, lower case
 // (0 left, 1 right, 2 double). Kept in traypop.ini under [opens], so that neither
 // switching between icons nor a restart of traypop forgets one.
 static std::vector<std::wstring> g_openers;
-// Keyboard clicks that do not need the mouse pointer on the icon: nothing they
+// Keyboard clicks that do not need the mouse pointer moved (ClickPlace): nothing they
 // opened was at the pointer (a switch like mute, a main window, a panel far away).
 // traypop.ini, [pointer], "key=0". A click not listed gets the pointer moved.
 static std::vector<std::wstring> g_noPointer;
@@ -1627,13 +1633,14 @@ static void OnChar(wchar_t ch, LPARAM lp) {
 // ---------------------------------------------------------------------------
 // Catching the menu or panel of a keyboard click
 // ---------------------------------------------------------------------------
-// A program places its icon menu or panel at the mouse pointer, at its icon (both
-// are the list's place), at the taskbar (hidden, at the bottom of the primary
-// monitor) or at a place of its own. For 1.5 s after a keyboard click, a menu-like
-// window that the clicked program shows anew, far from the click, is moved next to
-// it: its corner at the click, as a menu opened at the pointer would be, kept on
-// the monitor. Each window is moved once; when the program moves it again, it is
-// left where the program wants it (logged).
+// A program places its icon menu or panel at the mouse pointer (the click's place,
+// ClickPlace), at its icon (its row in the list), at the taskbar (hidden, at the
+// bottom of the primary monitor) or at a place of its own. For 1.5 s after a
+// keyboard click, a menu-like window that the clicked program shows anew, far from
+// the click, is moved: a standard menu with its corner to the click, as one opened
+// at the pointer would be, a panel to the middle of the monitor. Each window is
+// moved once; when the program moves it again, it is left where the program wants
+// it (logged).
 
 struct Caught {
     HWND h;
@@ -1714,7 +1721,7 @@ static void StopCatchHook() {
 
 // What the click being caught teaches about the mouse pointer (SetNoPointer).
 static std::wstring g_catchKey;       // the click: program, icon id, kind
-static bool g_catchPointerMoved;      // the pointer was put on the icon for it
+static bool g_catchPointerMoved;      // the pointer was put at the click for it
 static POINT g_catchPointer;          // where the pointer was at the click
 static bool g_catchLearned;           // learnt already (once per click)
 
@@ -1830,15 +1837,15 @@ static void CatchWindow(HWND h, ULONGLONG now) {
     const int w = r.right - r.left, ht = r.bottom - r.top;
     Caught c = {h, {r.left, r.top}, false, 0};
     const RECT& a = g_catchArea;
-    // Whatever opened at the click is where it belongs: a menu at the pointer (a
-    // standard one, or a home-made one like ShareX's), or a panel at its icon.
+    // Whatever opened at the click is where it belongs: a menu at the pointer, a
+    // standard one, or a home-made one like ShareX's.
     if (CloseTo(r, g_catchAt)) {
         Log(L"catch: \"%s\" %p opened at the click (%ld,%ld %dx%d), left there", cls, h, r.left, r.top, w, ht);
         g_caught.push_back(c);
         // With the pointer there it may have gone by the pointer; without it, it went
-        // by its icon's place.
+        // by the place named in the click.
         if (g_catchPointerMoved) LearnPointer(true, L"it opened at the pointer");
-        else LearnPointer(false, L"it opened at its icon without the pointer");
+        else LearnPointer(false, L"it opened at the click without the pointer");
         return;
     }
     // Far from the click. At the pointer, left elsewhere for this click: the program
@@ -1909,6 +1916,24 @@ static void OnCatchTimer() {
 // The click being watched made its program show a menu-like window.
 static bool CaughtAnything() { return !g_caught.empty(); }
 
+// Where a keyboard click happens. The always visible bar: on the icon. The popup is
+// gone with the click, so there it is one place for all icons, and their menus
+// open in the same spot each time. Most open to the right of the pointer and
+// downwards: from a little above and left of the middle they end up around it.
+static POINT ClickPlace() {
+    if (!PopupMode() || !g_shown) {
+        const RECT& rc = g_icons[g_sel].iconRc;
+        POINT at = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+        ClientToScreen(g_bar, &at);
+        return at;
+    }
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(g_bar, MONITOR_DEFAULTTONEAREST), &mi); // the list can have been dragged to another one
+    const RECT& a = mi.rcWork;
+    return {std::max((int)a.left, (int)(a.left + a.right) / 2 - Scale(130)),
+            std::max((int)a.top, (int)(a.top + a.bottom) / 2 - Scale(200))};
+}
+
 // Clicks the selected icon the same way the mouse would. "again": the repeat of a
 // click that only closed the program's open panel (OnClickCloseTimer).
 static void ClickSelection(ClickKind kind, bool again) {
@@ -1918,12 +1943,10 @@ static void ClickSelection(ClickKind kind, bool again) {
     g_keyClickExe = g_icons[g_sel].exe;
     for (wchar_t& ch : g_keyClickExe) ch = (wchar_t)towlower(ch);
     g_keyClickAgain = again;
-    const RECT rc = g_icons[g_sel].iconRc;
-    const POINT client = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
-    POINT screen = client;
-    ClientToScreen(g_bar, &screen);
-    // Many programs open their menu at the mouse position, so the mouse goes on the
-    // icon, unless this click was seen not to need it (SetNoPointer).
+    const TrayIcon ic = g_icons[g_sel]; // copy: the list may change while we notify
+    const POINT screen = ClickPlace();
+    // Many programs open their menu at the mouse position, so the mouse goes to the
+    // click, unless this click was seen not to need it (SetNoPointer).
     const std::wstring key = OpenerKey(g_keyClickExe, g_keyClickId, kind);
     const bool usePointer = key.empty() || std::find(g_noPointer.begin(), g_noPointer.end(), key) == g_noPointer.end();
     NoteUserMouse();
@@ -1934,27 +1957,27 @@ static void ClickSelection(ClickKind kind, bool again) {
     }
     POINT pointer;
     GetCursorPos(&pointer);
-    Log(L"click %s: pointer %s", key.empty() ? L"(program not known)" : key.c_str(), usePointer ? L"put on the icon" : L"left where it is (not needed)");
-    g_keyClickHwnd = g_icons[g_sel].hwnd;
-    StartCatch(g_icons[g_sel].pid, screen, key, usePointer, pointer);
+    Log(L"click %s: pointer %s", key.empty() ? L"(program not known)" : key.c_str(), usePointer ? L"put at the click" : L"left where it is (not needed)");
+    g_keyClickHwnd = ic.hwnd;
+    StartCatch(ic.pid, screen, key, usePointer, pointer);
     if (PopupMode() && g_shown) {
         HideAtOnce();
         SetBusy(true, key.c_str());
     }
     switch (kind) {
     case kClickLeft:
-        ForwardButton(WM_LBUTTONDOWN, client);
-        ForwardButton(WM_LBUTTONUP, client);
+        SendButton(ic, WM_LBUTTONDOWN, screen);
+        SendButton(ic, WM_LBUTTONUP, screen);
         break;
     case kClickRight:
-        ForwardButton(WM_RBUTTONDOWN, client);
-        ForwardButton(WM_RBUTTONUP, client);
+        SendButton(ic, WM_RBUTTONDOWN, screen);
+        SendButton(ic, WM_RBUTTONUP, screen);
         break;
     case kClickDouble:
-        ForwardButton(WM_LBUTTONDOWN, client);
-        ForwardButton(WM_LBUTTONUP, client);
-        ForwardButton(WM_LBUTTONDBLCLK, client);
-        ForwardButton(WM_LBUTTONUP, client);
+        SendButton(ic, WM_LBUTTONDOWN, screen);
+        SendButton(ic, WM_LBUTTONUP, screen);
+        SendButton(ic, WM_LBUTTONDBLCLK, screen);
+        SendButton(ic, WM_LBUTTONUP, screen);
         break;
     }
     // The list closes a moment later: the icon's menu or window takes over.
@@ -2438,6 +2461,10 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         // A move to anywhere but the place the keyboard put the pointer is the user's.
         if (!g_cursorMoved || screenPt.x != g_cursorSet.x || screenPt.y != g_cursorSet.y) g_userMoved = true;
+        if (g_clickHidden) { // the click put the pointer over the list, which is gone for the user
+            SetHover(-1, screenPt);
+            return 0;
+        }
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         const int index = HitTest(pt);

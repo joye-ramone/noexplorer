@@ -22,6 +22,12 @@
 #elif defined(PART_TRAYTEST)
 #define NAME "traytest"
 #define DESCRIPTION "traytest: test of traycore and traypop"
+#elif defined(PART_TAPCORE)
+#define NAME "tapcore"
+#define DESCRIPTION "tapcore: traycore for taptest, with other names"
+#elif defined(PART_TAPTEST)
+#define NAME "taptest"
+#define DESCRIPTION "taptest: test of the Windhawk mod traycore-tap"
 #elif defined(PART_DLGTEST)
 #define NAME "dlgtest"
 #define DESCRIPTION "dlgtest: test of the file dialog mod"

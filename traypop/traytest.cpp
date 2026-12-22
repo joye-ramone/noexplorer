@@ -564,7 +564,11 @@ int main(int argc, char** argv) {
                           "popup: End, Enter clicks the last icon");
                     POINT cur;
                     GetCursorPos(&cur);
-                    Check(PtInRect(&b2, cur) != FALSE, "popup: the click put the mouse pointer on the icon");
+                    MONITORINFO on = {sizeof(on)};
+                    GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &on);
+                    const int left = (on.rcWork.left + on.rcWork.right) / 2 - cur.x, up = (on.rcWork.top + on.rcWork.bottom) / 2 - cur.y;
+                    Check(left > 0 && left < (on.rcWork.right - on.rcWork.left) / 4 && up > 0 && up < (on.rcWork.bottom - on.rcWork.top) / 2,
+                          "popup: the click put the mouse pointer a little above and left of the monitor's middle");
                     Check(IsWindowVisible(bar) != FALSE, "popup: the bar stays open after a click");
                 }
                 if (GetForegroundWindow() == bar) {

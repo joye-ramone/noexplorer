@@ -1,6 +1,6 @@
 @echo off
 rem Builds all programs into out\ with CMake, Ninja and the clang-cl of the installed
-rem Visual Studio (x64), then checks the file dialog mod with Windhawk's compiler.
+rem Visual Studio (x64), then checks the Windhawk mods with Windhawk's compiler.
 rem Usage: build.bat [CMake options]     for example: build.bat -DNOEXPLORER_VERSION=1.2.3
 setlocal
 set "INSTALLER=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
@@ -25,5 +25,8 @@ if errorlevel 1 exit /b 1
 cmake --build "%~dp0build"
 if errorlevel 1 exit /b 1
 
-call "%~dp0filedlg\checkmod.bat" || exit /b 1
+rem The Windhawk mods, for 64-bit and 32-bit programs. traycore-tap is for 64-bit Explorer only, but a
+rem mod without "@architecture" is compiled for both, and an error only in the 32-bit one was missed once.
+call "%~dp0common\checkmod.bat" "%~dp0filedlg\file-dialog-fixed-view.wh.cpp" x86_64 i686 || exit /b 1
+call "%~dp0common\checkmod.bat" "%~dp0traypop\traycore-tap.wh.cpp" x86_64 i686 || exit /b 1
 echo Build OK
