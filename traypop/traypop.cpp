@@ -197,7 +197,7 @@ static std::wstring g_clock;          // the date and time as last drawn in the 
 static HWND g_core;                   // traycore's command window, null while it is not running
 static LONG g_lastSeq = -1;           // sequence of the records g_icons was built from
 static UINT g_msgCoreChanged;         // traycore's "records changed" notice
-static std::vector<TrayIcon> g_icons; // in the order they are shown
+static std::vector<TrayIcon> g_icons; // in the order they are shown: by program name (SyncIcons)
 static int g_hover = -1;      // index into g_icons, -1 for none
 static bool g_popupOpen = false; // NIN_POPUPOPEN was sent to the hovered icon
 static bool g_keyMode = false;   // the bar has the keyboard
@@ -796,7 +796,13 @@ static void SyncIcons() {
                 ic.hiddenByUser = InProgramList(g_hide, ic.exe) || InProgramList(g_hide, ic.exe + L"#" + std::to_wstring(ic.id));
                 next.push_back(std::move(ic));
             }
-            std::sort(next.begin(), next.end(), [](const TrayIcon& a, const TrayIcon& b) { return a.order < b.order; });
+            // By program name, ignoring case; one program's icons in the order they came.
+            // Icons whose program is not known go last.
+            std::sort(next.begin(), next.end(), [](const TrayIcon& a, const TrayIcon& b) {
+                if (a.exe.empty() != b.exe.empty()) return b.exe.empty();
+                const int byName = _wcsicmp(a.exe.c_str(), b.exe.c_str());
+                return byName != 0 ? byName < 0 : a.order < b.order;
+            });
         }
     }
 

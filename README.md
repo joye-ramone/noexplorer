@@ -528,6 +528,11 @@ program first saves a setting). One exception: when the daily
 A line under the list names these keys. `hints=0` under `[bar]` in the ini
 hides it.
 
+The icons are listed by program name (`Discord.exe`, `OneDrive.exe`, ...),
+ignoring case, so an icon stays in its place when its program starts again.
+Several icons of one program stay in the order they came; icons whose program
+is not known come last.
+
 ### Finding a row by typing
 
 This works the same in both lists. Typing selects the first row that has the
