@@ -272,10 +272,17 @@ static inline std::wstring PopListClock() {
     return std::wstring(day) + L" " + date + L"  " + time;
 }
 
+// Where the selection is, for the left end of the title line: "3 / 14", or "14"
+// when no row is selected (selected < 0).
+static inline std::wstring PopListCount(int selected, int total) {
+    return selected >= 0 && selected < total ? std::to_wstring(selected + 1) + L" / " + std::to_wstring(total)
+                                             : std::to_wstring(total);
+}
+
 // "name": the program, "what": what it lists. In the middle of "rc", above a thin
-// rule; "clock" (PopListClock) at the right end.
+// rule; "count" (PopListCount) at the left end, "clock" (PopListClock) at the right.
 static inline void PopListDrawTitle(HDC dc, const PopListFonts& fonts, const RECT& rc, const wchar_t* name, const wchar_t* what,
-                                    const std::wstring& clock) {
+                                    const std::wstring& count, const std::wstring& clock) {
     HBRUSH back = CreateSolidBrush(RGB(42, 42, 42)), rule = CreateSolidBrush(RGB(84, 84, 84));
     FillRect(dc, &rc, back);
     const RECT line = {rc.left, rc.bottom - 1, rc.right, rc.bottom};
@@ -291,9 +298,12 @@ static inline void PopListDrawTitle(HDC dc, const PopListFonts& fonts, const REC
     SetTextColor(dc, RGB(134, 134, 134));
     const int nameEnd = x + nameWidth + gap + PopListTextWidth(dc, what, wcslen(what));
     TextOutW(dc, x + nameWidth + gap, y, what, (int)wcslen(what));
-    const int clockLeft = rc.right - MulDiv(12, (int)fonts.dpi, 96) - PopListTextWidth(dc, clock.c_str(), clock.size());
+    const int edge = MulDiv(12, (int)fonts.dpi, 96);
+    const int clockLeft = rc.right - edge - PopListTextWidth(dc, clock.c_str(), clock.size());
     SetTextColor(dc, RGB(206, 206, 206));
     if (clockLeft > nameEnd + gap) TextOutW(dc, clockLeft, y, clock.c_str(), (int)clock.size()); // else no room for it
+    if (rc.left + edge + PopListTextWidth(dc, count.c_str(), count.size()) + gap < x)
+        TextOutW(dc, rc.left + edge, y, count.c_str(), (int)count.size()); // else no room for it
     SelectObject(dc, old);
 }
 

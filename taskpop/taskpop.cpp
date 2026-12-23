@@ -1062,7 +1062,8 @@ static void Paint(HWND hwnd) {
     PopListEnsureFonts(&g_fonts, g_dpi);
     HGDIOBJ oldFont = SelectObject(mem, g_fonts.rows);
     SetBkMode(mem, TRANSPARENT);
-    PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"taskpop", ListName().c_str(), g_clock = PopListClock());
+    PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"taskpop", ListName().c_str(),
+                     PopListCount(g_rows.empty() ? -1 : g_sel, (int)g_rows.size()), g_clock = PopListClock());
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const int size = IconSize();
     for (int i = g_top; i < (int)g_rows.size() && i < g_top + g_visible; ++i) {

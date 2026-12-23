@@ -405,7 +405,13 @@ not answer the request to add it again. Restarting the service brings the icon
 in. [nvidiatask.ps1](traypop/nvidiatask.ps1) creates a task that does this after
 each logon, as soon as `traycore` records icons, and only when the icon is
 missing. Restarting a service needs administrator rights, so Windows asks once,
-for creating the task:
+for creating the task.
+
+With the [Windhawk mod](#the-windhawk-mod-traycore-tap) the task should not be
+needed: the mod sees the icon when the service adds it to Explorer. At the one
+logon so far with the mod, the icon was the 4th one recorded, and the system log
+shows no restart of the service by the task. The task stays for logons without
+the mod. To create it:
 
 ```powershell
 Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$((Resolve-Path .\traypop\nvidiatask.ps1).Path)`""
@@ -573,7 +579,9 @@ window that is gone. So `traycore` does nothing about Explorer's dead icons.
 Both lists are 960 pixels wide at 100 % scaling (less on a narrow monitor) and
 use a fixed-width font: Cascadia Mono, or Consolas where that is missing. The
 line at the top names the tool and shows the date and time, since the taskbar's
-clock is gone with the taskbar. The mouse drags the list by it; the list stays
+clock is gone with the taskbar. At its left end it counts: "3 / 14" is the third
+of 14 rows, just "14" when no row is selected (traypop counts the icons it
+lists, without the ones kept out). The mouse drags the list by it; the list stays
 there until it closes and opens in the middle again the next time. A
 right-click on it opens the tool's menu (`taskpop`: key hints on or off, Exit).
 
@@ -920,22 +928,27 @@ a held-down Tab and `hints=0` were not tried by a script.
 `taptest.exe` passes all 28 checks. While `traycore` hung, the longest a
 message to the fake taskbar took with the mod in it was under 2 ms.
 
+The Windhawk mod on this machine (Windows 11 build 26300):
+
+- Loaded into a running Explorer: `traycore` dropped its own window within a
+  second and kept its 13 icons. A test program's icon (added, its tip changed,
+  removed) and progress bar with overlay icon and text all arrived through the
+  mod; Explorer answered the tip change in 0.33 ms. Explorer's own icons
+  (volume, Bluetooth) now arrive with their callback message too, because
+  Explorer registers them through its taskbar window.
+- After an Explorer restart the mod was there again at once, `traycore` made no
+  window, and the same test passed. Full screen, broken in that session by an
+  earlier restart with `traycore`'s own window there, worked again on both
+  monitors (see [How it works](#how-it-works) for what else was different).
+- After a logon with the mod: all 15 icons, [NVIDIA's](#nvidias-tray-icon)
+  among them, and no window of `traycore`'s. Then Explorer was restarted: the
+  mod came back, the icons stayed, the test passed, and full screen windows
+  covered the taskbar on both monitors.
+
 Not checked yet:
 
-- **The Windhawk mod from Explorer's start.** It was loaded into a running
-  Explorer (Windows 11 build 26300): `traycore` dropped its own window within a
-  second, kept its 13 icons, and a test program's icon (added, its tip changed,
-  removed) and progress bar with overlay icon and text all arrived through the
-  mod; Explorer answered the tip change in 0.33 ms. After an Explorer restart
-  the mod was there again at once, `traycore` made no window, and the same test
-  passed. Explorer's own icons (volume, Bluetooth) now arrive with their
-  callback message too, because Explorer registers them through its taskbar
-  window. Full screen, broken in that session by an earlier restart with
-  `traycore`'s own window there, worked again on both monitors after this
-  restart (see [How it works](#how-it-works) for what else was different).
-  Not tried yet: a logon with the mod.
-- **A real logon with the wait for Explorer's taskbar,** and a real restart of
-  Explorer. Both were checked with a stand-in for Explorer and a copy of
+- **Without the mod: a real logon with the wait for Explorer's taskbar,** and
+  a real restart of Explorer. Both were checked with a stand-in for Explorer and a copy of
   `traycore` with other names: starting before it, after it, without it, and
   `--exit` while waiting. The stand-in killed and started again at once found no
   window of `traycore`; it came back 3 s later (the copy waited 3 s, not 10).

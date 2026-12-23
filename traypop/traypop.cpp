@@ -2178,7 +2178,14 @@ static void Paint(HWND hwnd) {
         PopListEnsureFonts(&g_fonts, g_dpi);
         oldFont = SelectObject(mem, g_fonts.rows);
         SetBkMode(mem, TRANSPARENT);
-        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"tray icons", g_clock = PopListClock());
+        int total = 0, selected = -1; // among the icons shown
+        for (size_t i = 0; i < g_icons.size(); ++i) {
+            if (!g_icons[i].shown()) continue;
+            if (g_keyMode && (int)i == g_sel) selected = total;
+            ++total;
+        }
+        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"tray icons",
+                         PopListCount(selected, total), g_clock = PopListClock());
     }
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const int size = IconSize();
