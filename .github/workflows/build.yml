@@ -33,6 +33,7 @@ jobs:
                     traypop/traycore.h, traypop/nvidiatask.ps1, notepop/notepop.h, `
                     filedlg/file-dialog-fixed-view.wh.cpp, `
                     README.md, LICENSE $dir
+          Copy-Item examples $dir -Recurse
           New-Item -ItemType Directory -Force "$dir/licenses" | Out-Null
           Copy-Item third_party/ghupdate/LICENSE "$dir/licenses/ghupdate.txt"
           Compress-Archive -Path "$dir/*" -DestinationPath noexplorer-windows-x64.zip -Force

@@ -44,8 +44,8 @@ logon through scheduled tasks (see [Install](#install)).
 
 Each release on the [Releases](https://github.com/joye-ramone/noexplorer/releases)
 page has `noexplorer-windows-x64.zip`: the five programs, the two headers for
-other tools (`traycore.h`, `notepop.h`), the Windhawk mod's source, this file
-and the license. Unpack it into a folder of your choice and follow
+other tools (`traycore.h`, `notepop.h`), the Windhawk mod's source, [example
+settings](#settings), this file and the license. Unpack it into a folder of your choice and follow
 [Install](#install) from step 2. Releases after v0.3.0 also have the five
 programs as files of their own. The programs are 64-bit and need Windows 10 or
 11; they are not signed.
@@ -377,6 +377,15 @@ Copy-Item .\out\taskpop.exe, .\out\notepop.exe, .\out\volpop.exe, .\notepop\note
 Little appears besides volpop's microphone icon in the tray: the window list
 waits for its hotkey (Win+Shift+Q), and notepop shows no notices yet, only the
 [lines](#lines-the-active-monitor) on the active monitor.
+
+### Settings
+
+Each program works without a settings file. [examples](examples) has a complete one
+for each, with every setting, its default and what it does:
+[notepop.ini](examples/notepop.ini), [taskpop.ini](examples/taskpop.ini),
+[traypop.ini](examples/traypop.ini) and [volpop.ini](examples/volpop.ini). Copy the
+lines you want to change into the file of that name next to the program. Copying a
+whole example over your own file would lose what is saved in it.
 
 ### Start at logon
 
@@ -1009,6 +1018,7 @@ Shared by all parts:
 |---|---|
 | [build.bat](build.bat) | Finds Visual Studio, builds everything, checks the mods |
 | [checkmod.bat](common/checkmod.bat) | Compiles a Windhawk mod with Windhawk's compiler, as a check |
+| [examples](examples) | A complete settings file for each program, with the defaults |
 | [CMakeLists.txt](CMakeLists.txt) | The programs, the compiler's options, the version |
 | [version.rc](common/version.rc) | Name, description and version in each program's Properties |
 | [version.h.in](common/version.h.in) | The version for the sources; CMake fills it in |
@@ -1259,7 +1269,7 @@ ttl=30
 [lines]
 width=3
 height=50
-seconds=3
+ms=3000
 blink=300
 bottom=100
 bottom_width=2
@@ -1299,7 +1309,7 @@ How they behave:
   `height` is their length in percent of the monitor's height, `bottom` that of the
   line on the taskbar in percent of the monitor's width, `bottom_width` how thick
   it is. 0 percent is no such line; each is in the middle of its edge.
-  `seconds` is how long the side lines show, 0 for always; `blink` is how many
+  `ms` is how many milliseconds the side lines show, 0 for always; `blink` is how many
   milliseconds they are on, and off, in turn, 0 for no blinking.
   `color` is red, green, blue.
   A change shows when another window becomes active; to get the lines back after

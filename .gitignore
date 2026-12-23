@@ -8,6 +8,7 @@
 
 # Made while running: each program's saved settings, and logs
 *.ini
+!/examples/*.ini
 *.log
 
 # Release packaging (the build workflow makes them)

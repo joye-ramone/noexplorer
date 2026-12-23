@@ -78,7 +78,7 @@
 //     [lines]
 //     width=3                   of the side lines, in pixels at 100% scaling; 0 = no lines at all
 //     height=50                 the side lines, in percent of the monitor's height; 0 = none
-//     seconds=3                 how long the side lines show when the monitor changes; 0 = always
+//     ms=3000                   how long the side lines show when the monitor changes; 0 = always
 //     blink=300                 they are on and off for this many milliseconds; 0 = they do not blink
 //     bottom=100                the line on the taskbar, in percent of the monitor's width; 0 = none
 //     bottom_width=2            how thick that one is, in pixels at 100% scaling
@@ -148,7 +148,7 @@ static const wchar_t kLineClass[] = L"NotePopLine";
 static const wchar_t kDefaultLineColor[] = L"#00D26A"; // green: the notices are orange
 static const int kDefaultLineWidth = 3;
 static const int kDefaultBottomWidth = 2;
-static const int kDefaultSideSeconds = 3;
+static const int kDefaultSideMs = 3000;
 static const int kDefaultBlinkMs = 300;
 static const int kDefaultLineHeight = 50;   // percent of the monitor's height
 static const int kDefaultBottomLength = 100; // percent of its width
@@ -572,7 +572,7 @@ static void PlaceLines(HMONITOR mon) {
     const unsigned long rgb = wcstoul(color[0] == L'#' ? color + 1 : color, nullptr, 16);
     g_lineColor = RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
 
-    g_sideMs = std::clamp((int)GetPrivateProfileIntW(L"lines", L"seconds", kDefaultSideSeconds, g_iniPath.c_str()), 0, 3600) * 1000;
+    g_sideMs = std::max((int)GetPrivateProfileIntW(L"lines", L"ms", kDefaultSideMs, g_iniPath.c_str()), 0);
     g_sideBlinkMs = std::max((int)GetPrivateProfileIntW(L"lines", L"blink", kDefaultBlinkMs, g_iniPath.c_str()), 0);
     if (mon != g_linesMonitor) {
         g_sideSince = GetTickCount64();
