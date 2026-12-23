@@ -2190,7 +2190,7 @@ static void Paint(HWND hwnd) {
             if (g_keyMode && (int)i == g_sel) selected = total;
             ++total;
         }
-        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"tray icons",
+        PopListDrawTitle(mem, g_fonts, {1, 1, rc.right - 1, TitleHeight()}, L"traypop", L"icons",
                          PopListCount(selected, total), g_clock = PopListClock());
     }
     const UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
