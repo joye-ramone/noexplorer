@@ -1209,8 +1209,12 @@ when to show it, when to take it away, and what happens when it is chosen.
   the sender, which then does what the notice is about.
 - notepop never takes the keyboard, and is hidden while there is nothing to
   show.
-- The strip lies on the taskbar, and goes to the monitor the mouse is on. With
-  a hidden taskbar it sits in the same place, at the bottom edge of the screen.
+- The strip lies on the taskbar, and goes to the monitor of the window you work
+  in, chosen as the lists choose theirs: the active window's. When the desktop
+  or the taskbar is active it goes by the mouse pointer; when the active window
+  is a panel (a tool window or an always-on-top popup, like the lists or the
+  Start menu) or minimized, it stays where it is. With a hidden taskbar it sits
+  in the same place, at the bottom edge of the screen.
   The strip's window is *owned* by that taskbar, so Windows keeps it in front,
   also when the Start menu lifts the taskbar above all ordinary windows. Being
   always-on-top alone is not enough: the taskbar covers such a window each time
@@ -1247,7 +1251,7 @@ notepop.exe --exit                close the running instance
 hotkey=Win+Shift+G
 [place]
 corner=taskbar-left
-monitor=mouse
+monitor=window
 [notices]
 ttl=30
 [update]
@@ -1256,7 +1260,7 @@ check=yes
 
 `corner` is `taskbar-left`, or `bottom-left`, `bottom-right`, `top-left` or
 `top-right` for a corner of the screen next to the taskbar. `monitor` is
-`mouse` or `primary`. The place is read again whenever the strip changes.
+`window` (the monitor of the active window, see above), `mouse` or `primary`. The place is read again whenever the strip changes.
 `ttl` is how many seconds a notice stays, 0 for no limit; it is read again for
 each notice. Live items have no limit. `check` is the daily look for
 [new versions](#updates), `yes` or `no`; while it is not there, notepop asks.

@@ -104,7 +104,7 @@ static const wchar_t kDefaultHotkey[] = L"Win+Shift+G";
 static const ULONGLONG kCardMs = 6000; // how long a new notice stays a card
 static const int kDefaultTtlSec = 30;  // how long a notice stays at all
 static const UINT kTickMs = 250;
-static const UINT kFollowMs = 50; // how often it is looked which monitor the mouse is on
+static const UINT kFollowMs = 50; // how often it is looked which monitor the active window (or the mouse) is on
 static const size_t kMaxItems = 12;    // older notices make room for new ones
 enum { kHotkeyId = 1 };
 enum { kTimerTick = 1, kTimerUpdate = 2, kTimerFollow = 3 };
@@ -143,7 +143,8 @@ static UINT g_dpi = 96;
 static HFONT g_font;  // made for g_dpi
 static HFONT g_glyph; // the same, for the default icon; null when Windows' icon font is missing
 static HMONITOR g_monitor;  // the one the strip was placed on
-static bool g_followMouse;  // setting: the strip goes to the monitor the mouse is on
+enum class Follow { Window, Mouse, Primary };
+static Follow g_follow;     // setting: which monitor the strip goes to
 static bool g_covered;      // a full screen window covers that monitor's taskbar: the strip is hidden
 static bool g_onTaskbar;    // setting: the strip lies on the taskbar
 static UINT g_msgChosen, g_msgTaskbarCreated;
@@ -225,13 +226,45 @@ static HMONITOR PrimaryMonitor() {
     return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
 }
 
-// The monitor the strip belongs on now. The pointer cannot be read while the
+// The monitor of the window the user works in, as traypop and taskpop choose it:
+// the active window's. "stay" when that window says nothing about it: none, a
+// minimized one, a panel (a tool window or an always-on-top popup, like the lists
+// and the Start menu), or notepop's own. Null without "stay" when the desktop or
+// the taskbar is active: then the mouse pointer says where the user is.
+static HMONITOR ActiveWindowMonitor(bool* stay) {
+    *stay = true;
+    const HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg) || !GetWindowThreadProcessId(fg, &pid) || pid == GetCurrentProcessId())
+        return nullptr;
+    wchar_t cls[64] = L"";
+    GetClassNameW(fg, cls, ARRAYSIZE(cls));
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+        wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+        *stay = false;
+        return nullptr;
+    }
+    const LONG ex = GetWindowLongW(fg, GWL_EXSTYLE), style = GetWindowLongW(fg, GWL_STYLE);
+    if ((ex & WS_EX_TOOLWINDOW) || ((ex & WS_EX_TOPMOST) && (style & WS_POPUP))) return nullptr;
+    const HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+    *stay = mon == nullptr;
+    return mon;
+}
+
+// The monitor the strip belongs on now ([place] monitor=: window, mouse or
+// primary). Neither the active window nor the pointer can be read while the
 // computer is locked: the strip then stays where it is.
 static HMONITOR WantedMonitor() {
+    if (g_follow == Follow::Primary) return PrimaryMonitor();
+    const HMONITOR here = g_monitor ? g_monitor : nullptr;
+    if (g_follow == Follow::Window) {
+        bool stay = false;
+        if (const HMONITOR mon = ActiveWindowMonitor(&stay)) return mon;
+        if (stay && here) return here;
+    }
     POINT pt;
-    if (!g_followMouse) return PrimaryMonitor();
     if (GetCursorPos(&pt)) return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    return g_monitor ? g_monitor : PrimaryMonitor();
+    return here ? here : PrimaryMonitor();
 }
 
 // The taskbar on a monitor, or null. Explorer's only: traycore has a window of
@@ -339,9 +372,11 @@ static void Layout() {
     }
     wchar_t corner[32], monitor[32];
     GetPrivateProfileStringW(L"place", L"corner", L"taskbar-left", corner, ARRAYSIZE(corner), g_iniPath.c_str());
-    GetPrivateProfileStringW(L"place", L"monitor", L"mouse", monitor, ARRAYSIZE(monitor), g_iniPath.c_str());
+    GetPrivateProfileStringW(L"place", L"monitor", L"window", monitor, ARRAYSIZE(monitor), g_iniPath.c_str());
     g_onTaskbar = _wcsicmp(corner, L"taskbar-left") == 0;
-    g_followMouse = _wcsicmp(monitor, L"primary") != 0;
+    g_follow = _wcsicmp(monitor, L"primary") == 0 ? Follow::Primary
+               : _wcsicmp(monitor, L"mouse") == 0 ? Follow::Mouse
+                                                  : Follow::Window;
     const bool top = _wcsnicmp(corner, L"top", 3) == 0;
     const bool left = g_onTaskbar || wcsstr(corner, L"left") != nullptr;
 
@@ -354,7 +389,7 @@ static void Layout() {
     if (mon != g_monitor) Log(L"strip on monitor %ld,%ld-%ld,%ld", mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom);
     g_monitor = mon;
     SetTimer(g_wnd, kTimerTick, kTickMs, nullptr); // also tries again when the strip could not be made
-    if (g_followMouse) SetTimer(g_wnd, kTimerFollow, kFollowMs, nullptr);
+    if (g_follow != Follow::Primary) SetTimer(g_wnd, kTimerFollow, kFollowMs, nullptr);
     else KillTimer(g_wnd, kTimerFollow);
     if (!ChooseStrip(mon)) return;
     UINT dpiX = 96, dpiY = 96;
@@ -512,8 +547,8 @@ static bool Age(Item* item, bool visible, DWORD lastInput) {
 // A few times a second while there are notices: cards that have had their time
 // shrink to icons, notices that are too old or whose program is gone are dropped,
 // and the strip stays with its taskbar and makes room for a full screen window.
-// Following the mouse to another monitor has a faster timer of its own, because
-// that look costs much less than these.
+// Following the active window (or the mouse) to another monitor has a faster timer
+// of its own, because that look costs much less than these.
 static void Tick() {
     // Explorer may have ended or started: no strip, or one for another taskbar.
     bool changed = !IsWindow(g_strip) || WantedMonitor() != g_monitor ||
