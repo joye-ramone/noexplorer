@@ -1259,6 +1259,8 @@ ttl=30
 [lines]
 width=3
 height=50
+seconds=3
+blink=300
 bottom=100
 bottom_width=2
 color=#00D26A
@@ -1277,14 +1279,19 @@ each notice. Live items have no limit. `check` is the daily look for
 ## Lines: the active monitor
 
 With two monitors it is hard to see in Windows 11 which window is active. notepop
-draws green lines on the monitor the active window is on: at its left and right
-edge, and a thinner one along the bottom of its taskbar. They are always there, with or without notices, and move when a window on
-the other monitor becomes active or the active one is moved there.
+shows it with green lines, with or without notices:
+
+- A thin one along the bottom of the taskbar is always there, on the monitor the
+  active window is on.
+- Two at the left and right edge of that monitor blink for three seconds when it
+  becomes the active one: a window there was made active, or moved there.
+
+How they behave:
 
 - The monitor is found as for the strip (above), whatever `monitor` says: a panel
   leaves the lines where they are, and on the desktop they go by the mouse pointer.
-- Clicks go through the lines, so a scroll bar at the edge still works. A line the
-  mouse comes to is hidden until the mouse leaves it.
+- Clicks go through the lines, so a scroll bar at the edge still works. A side
+  line the mouse comes to is hidden until the mouse leaves it.
 - The line on the taskbar is owned by the taskbar, like the strip, and so stays in
   front of it. With a hidden taskbar it is at the bottom edge of the screen.
 - While a full screen window covers that monitor's taskbar the lines are hidden.
@@ -1292,13 +1299,15 @@ the other monitor becomes active or the active one is moved there.
   `height` is their length in percent of the monitor's height, `bottom` that of the
   line on the taskbar in percent of the monitor's width, `bottom_width` how thick
   it is. 0 percent is no such line; each is in the middle of its edge.
+  `seconds` is how long the side lines show, 0 for always; `blink` is how many
+  milliseconds they are on, and off, in turn, 0 for no blinking.
   `color` is red, green, blue.
   A change shows when another window becomes active; to get the lines back after
   `width=0`, start notepop again.
 
 Checked with a script on two monitors at 100%, with pictures of the screen: a
 window made active on the one and moved to the other, maximized, full screen, and
-back; the mouse on each line; the Start menu open; a point under a line belongs to
+back; the blinking; the mouse on each line; the Start menu open; a point under a line belongs to
 the window there. Not checked: mixed DPI, more than two monitors, unplugging one, a
 hidden taskbar, a restart of Explorer.
 

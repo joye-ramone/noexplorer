@@ -38,10 +38,11 @@
 //   icons that change often). They have no orange line and sit at the corner
 //   end of the strip, so they do not move when notices come and go.
 //
-//   Lines: bright lines at the left and right edge of the monitor the active
-//   window is on, and at the bottom of its taskbar, always there, so that it can
-//   be seen from the corner of the eye which monitor has the keyboard. Clicks go
-//   through them, and one the mouse comes to is hidden meanwhile. The bottom one
+//   Lines: they show which monitor has the keyboard, so that it can be seen from
+//   the corner of the eye. One at the bottom of the taskbar is always there on
+//   the active window's monitor. Two at the left and right edge blink for a few
+//   seconds when that becomes another monitor. Clicks go through all of them, and
+//   a side line the mouse comes to is hidden meanwhile. The bottom one
 //   is owned by the taskbar, like the strip. They have nothing to do with the
 //   notices except the way the monitor and its taskbar are found.
 //
@@ -77,6 +78,8 @@
 //     [lines]
 //     width=3                   of the side lines, in pixels at 100% scaling; 0 = no lines at all
 //     height=50                 the side lines, in percent of the monitor's height; 0 = none
+//     seconds=3                 how long the side lines show when the monitor changes; 0 = always
+//     blink=300                 they are on and off for this many milliseconds; 0 = they do not blink
 //     bottom=100                the line on the taskbar, in percent of the monitor's width; 0 = none
 //     bottom_width=2            how thick that one is, in pixels at 100% scaling
 //     color=#00D26A             red, green, blue
@@ -145,6 +148,8 @@ static const wchar_t kLineClass[] = L"NotePopLine";
 static const wchar_t kDefaultLineColor[] = L"#00D26A"; // green: the notices are orange
 static const int kDefaultLineWidth = 3;
 static const int kDefaultBottomWidth = 2;
+static const int kDefaultSideSeconds = 3;
+static const int kDefaultBlinkMs = 300;
 static const int kDefaultLineHeight = 50;   // percent of the monitor's height
 static const int kDefaultBottomLength = 100; // percent of its width
 static const int kLineReach = 8;          // the mouse is "on" a line from this many pixels away (at 100% scaling)
@@ -175,6 +180,8 @@ struct Line {
 };
 static Line g_lines[kLineCount];
 static int g_lineReach = kLineReach;
+static ULONGLONG g_sideSince;       // when the lines came to this monitor
+static int g_sideMs, g_sideBlinkMs; // settings: how long the side lines show (0: always), and stay on or off (0: no blinking)
 static HMONITOR g_linesMonitor; // the one they are on, null: not placed yet
 static COLORREF g_lineColor;
 static UINT g_msgChosen, g_msgTaskbarCreated;
@@ -510,15 +517,24 @@ static void HideLines() {
         if (line.wnd) ShowWindow(line.wnd, SW_HIDE);
 }
 
-// Shows the lines, except one the mouse is on.
+// Is it the time for the side lines? For a while after the monitor changed, on and off in turn.
+static bool SideLinesOn() {
+    const ULONGLONG age = GetTickCount64() - g_sideSince;
+    if (g_sideMs && age >= (ULONGLONG)g_sideMs) return false;
+    return !g_sideMs || !g_sideBlinkMs || age / g_sideBlinkMs % 2 == 0;
+}
+
+// Shows the bottom line, and the side lines when it is their time, except one the mouse is on.
 static void ShowLines() {
+    const bool side = SideLinesOn();
     POINT pt;
     const bool known = GetCursorPos(&pt) != FALSE;
-    for (const Line& line : g_lines) {
+    for (int i = 0; i < kLineCount; ++i) {
+        const Line& line = g_lines[i];
         if (!line.wnd) continue;
         RECT reach = line.rc;
         InflateRect(&reach, g_lineReach, g_lineReach);
-        const bool show = !IsRectEmpty(&line.rc) && !(known && PtInRect(&reach, pt));
+        const bool show = !IsRectEmpty(&line.rc) && (i == kLineBottom || (side && !(known && PtInRect(&reach, pt))));
         if (show != (IsWindowVisible(line.wnd) != FALSE)) ShowWindow(line.wnd, show ? SW_SHOWNA : SW_HIDE);
     }
 }
@@ -556,8 +572,12 @@ static void PlaceLines(HMONITOR mon) {
     const unsigned long rgb = wcstoul(color[0] == L'#' ? color + 1 : color, nullptr, 16);
     g_lineColor = RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
 
-    if (mon != g_linesMonitor)
+    g_sideMs = std::clamp((int)GetPrivateProfileIntW(L"lines", L"seconds", kDefaultSideSeconds, g_iniPath.c_str()), 0, 3600) * 1000;
+    g_sideBlinkMs = std::max((int)GetPrivateProfileIntW(L"lines", L"blink", kDefaultBlinkMs, g_iniPath.c_str()), 0);
+    if (mon != g_linesMonitor) {
+        g_sideSince = GetTickCount64();
         Log(L"lines on monitor %ld,%ld-%ld,%ld", mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom);
+    }
     g_linesMonitor = mon;
     UINT dpiX = 96, dpiY = 96;
     if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) dpiX = 96;
@@ -600,7 +620,7 @@ static void FollowLines() {
     if (hidden || mon != g_linesMonitor || active != lastActive || !g_lines[kLineBottom].wnd ||
         g_lines[kLineBottom].wnd != StripFor(TaskbarOn(mon), true) || IsBehind(g_lines[kLineBottom].wnd, TaskbarOn(mon)))
         PlaceLines(mon);
-    else ShowLines(); // the mouse may have come to one, or left it
+    else ShowLines(); // they blink, and the mouse may have come to one or left it
     hidden = false;
     lastActive = active;
 }
