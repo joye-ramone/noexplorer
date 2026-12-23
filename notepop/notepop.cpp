@@ -12,7 +12,7 @@
 //   that sent the notice takes it away. This time begins with the first key press
 //   or mouse move after the notice came, so nothing comes and goes while the user
 //   is away. All notices sit in one strip at the left end of the taskbar, on the
-//   monitor the mouse is on; the strip is hidden while there are none. It never
+//   monitor of the active window; the strip is hidden while there are none. It never
 //   takes the keyboard.
 //
 //   The strip's window is owned by that monitor's taskbar. Windows then keeps it
@@ -37,6 +37,13 @@
 //   and stay until the program takes them away (traypop does this for tray
 //   icons that change often). They have no orange line and sit at the corner
 //   end of the strip, so they do not move when notices come and go.
+//
+//   Lines: bright lines at the left and right edge of the monitor the active
+//   window is on, and at the bottom of its taskbar, always there, so that it can
+//   be seen from the corner of the eye which monitor has the keyboard. Clicks go
+//   through them, and one the mouse comes to is hidden meanwhile. The bottom one
+//   is owned by the taskbar, like the strip. They have nothing to do with the
+//   notices except the way the monitor and its taskbar are found.
 //
 //   New versions: notepop looks for them on GitHub, for all the programs in its
 //   folder, once a day if the user said so (a notice asks) or when NP_UPDATE
@@ -66,7 +73,13 @@
 //     [place]
 //     corner=taskbar-left       on the taskbar; or a corner of the free area:
 //                               bottom-left, bottom-right, top-left, top-right
-//     monitor=mouse             the one the mouse is on, or primary
+//     monitor=window            the active window's; or mouse (the one the mouse is on), or primary
+//     [lines]
+//     width=3                   of the side lines, in pixels at 100% scaling; 0 = no lines at all
+//     height=50                 the side lines, in percent of the monitor's height; 0 = none
+//     bottom=100                the line on the taskbar, in percent of the monitor's width; 0 = none
+//     bottom_width=2            how thick that one is, in pixels at 100% scaling
+//     color=#00D26A             red, green, blue
 //     [notices]
 //     ttl=30                    seconds a notice stays; 0 = until its sender takes it away
 //     [keys]
@@ -107,7 +120,7 @@ static const UINT kTickMs = 250;
 static const UINT kFollowMs = 50; // how often it is looked which monitor the active window (or the mouse) is on
 static const size_t kMaxItems = 12;    // older notices make room for new ones
 enum { kHotkeyId = 1 };
-enum { kTimerTick = 1, kTimerUpdate = 2, kTimerFollow = 3 };
+enum { kTimerTick = 1, kTimerUpdate = 2, kTimerFollow = 3, kTimerLines = 4 };
 enum : UINT { kMsgReloadHotkey = WM_APP + 20, kMsgUpdate = WM_APP + 21 };
 
 struct Item { // one notice
@@ -128,11 +141,19 @@ struct Item { // one notice
 };
 
 static const wchar_t kStripClass[] = L"NotePopStrip";
+static const wchar_t kLineClass[] = L"NotePopLine";
+static const wchar_t kDefaultLineColor[] = L"#00D26A"; // green: the notices are orange
+static const int kDefaultLineWidth = 3;
+static const int kDefaultBottomWidth = 2;
+static const int kDefaultLineHeight = 50;   // percent of the monitor's height
+static const int kDefaultBottomLength = 100; // percent of its width
+static const int kLineReach = 8;          // the mouse is "on" a line from this many pixels away (at 100% scaling)
 
 static HWND g_wnd;   // the main window, never shown: gets the messages of other programs
 struct Strip { // a window that can show the notices
     HWND wnd;
     HWND owner; // the taskbar it was made for, or null
+    bool line;  // the line at the bottom of the taskbar, not a strip
 };
 static std::vector<Strip> g_strips; // one for each taskbar, so that none has to be made while the Start menu is open
 static HWND g_strip;                // the one in use, null when there is none
@@ -147,6 +168,15 @@ enum class Follow { Window, Mouse, Primary };
 static Follow g_follow;     // setting: which monitor the strip goes to
 static bool g_covered;      // a full screen window covers that monitor's taskbar: the strip is hidden
 static bool g_onTaskbar;    // setting: the strip lies on the taskbar
+enum { kLineLeft, kLineRight, kLineBottom, kLineCount };
+struct Line {
+    HWND wnd = nullptr; // the bottom one is one of g_strips
+    RECT rc = {};       // its place on the screen; empty: it is not wanted
+};
+static Line g_lines[kLineCount];
+static int g_lineReach = kLineReach;
+static HMONITOR g_linesMonitor; // the one they are on, null: not placed yet
+static COLORREF g_lineColor;
 static UINT g_msgChosen, g_msgTaskbarCreated;
 static UINT g_hotMods, g_hotVk;
 static bool g_hotRegistered;
@@ -251,20 +281,25 @@ static HMONITOR ActiveWindowMonitor(bool* stay) {
     return mon;
 }
 
-// The monitor the strip belongs on now ([place] monitor=: window, mouse or
-// primary). Neither the active window nor the pointer can be read while the
-// computer is locked: the strip then stays where it is.
-static HMONITOR WantedMonitor() {
-    if (g_follow == Follow::Primary) return PrimaryMonitor();
-    const HMONITOR here = g_monitor ? g_monitor : nullptr;
-    if (g_follow == Follow::Window) {
-        bool stay = false;
-        if (const HMONITOR mon = ActiveWindowMonitor(&stay)) return mon;
-        if (stay && here) return here;
-    }
+static HMONITOR PointerMonitor(HMONITOR here) {
     POINT pt;
     if (GetCursorPos(&pt)) return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     return here ? here : PrimaryMonitor();
+}
+
+// The monitor the user works on, for something that is on "here" now (or null).
+// Neither the active window nor the pointer can be read while the computer is
+// locked: the answer is then "here".
+static HMONITOR WorkMonitor(HMONITOR here) {
+    bool stay = false;
+    if (const HMONITOR mon = ActiveWindowMonitor(&stay)) return mon;
+    return stay && here ? here : PointerMonitor(here);
+}
+
+// The monitor the strip belongs on now ([place] monitor=: window, mouse or primary).
+static HMONITOR WantedMonitor() {
+    if (g_follow == Follow::Primary) return PrimaryMonitor();
+    return g_follow == Follow::Window ? WorkMonitor(g_monitor) : PointerMonitor(g_monitor);
 }
 
 // The taskbar on a monitor, or null. Explorer's only: traycore has a window of
@@ -320,32 +355,37 @@ static bool IsCovered(HMONITOR mon) {
     return false;
 }
 
-// Is the strip behind its taskbar?
-static bool IsBehindTaskbar() {
-    if (!g_onTaskbar || !g_strip) return false;
-    const HWND bar = TaskbarOn(g_monitor);
-    if (!bar) return false;
-    for (HWND h = GetWindow(g_strip, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
+// Is a window of ours (the strip, a line) behind the taskbar?
+static bool IsBehind(HWND wnd, HWND bar) {
+    if (!wnd || !bar) return false;
+    for (HWND h = GetWindow(wnd, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
         if (h == bar) return true;
     return false;
 }
 
-// The strip for a taskbar (null: for none), made when there is none yet. What
+static void DropStrip(HWND wnd) {
+    g_strips.erase(std::remove_if(g_strips.begin(), g_strips.end(), [&](const Strip& s) { return s.wnd == wnd; }), g_strips.end());
+}
+
+// The strip (or the line) for a taskbar (null: for none), made when there is none yet. What
 // Windows says about a window's owner is not asked: it is "none" while the Start
 // menu is open.
-static HWND StripFor(HWND owner) {
+static HWND StripFor(HWND owner, bool line = false) {
     for (size_t i = g_strips.size(); i-- > 0;) // strips whose taskbar, or who themselves, are gone
         if (!IsWindow(g_strips[i].wnd)) g_strips.erase(g_strips.begin() + i);
         else if (g_strips[i].owner && !IsWindow(g_strips[i].owner)) DestroyWindow(g_strips[i].wnd); // WM_DESTROY drops it
     for (const Strip& strip : g_strips)
-        if (strip.owner == owner) return strip.wnd;
-    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    HWND wnd = CreateWindowExW(exStyle, kStripClass, L"Note pop", WS_POPUP, 0, 0, 0, 0, owner, nullptr, g_inst, nullptr);
+        if (strip.owner == owner && strip.line == line) return strip.wnd;
+    // Clicks go through a line: layered and transparent.
+    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (line ? WS_EX_LAYERED | WS_EX_TRANSPARENT : 0);
+    const wchar_t* cls = line ? kLineClass : kStripClass;
+    HWND wnd = CreateWindowExW(exStyle, cls, L"Note pop", WS_POPUP, 0, 0, 0, 0, owner, nullptr, g_inst, nullptr);
     const DWORD error = wnd ? 0 : GetLastError();
     if (!wnd && owner) // better one that the taskbar can cover than none
-        wnd = CreateWindowExW(exStyle, kStripClass, L"Note pop", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
-    Log(L"strip %p for taskbar %p, error %lu", wnd, owner, error);
-    if (wnd) g_strips.push_back({wnd, owner});
+        wnd = CreateWindowExW(exStyle, cls, L"Note pop", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
+    if (wnd && line) SetLayeredWindowAttributes(wnd, 0, 255, LWA_ALPHA);
+    Log(L"%s %p for taskbar %p, error %lu", line ? L"line" : L"strip", wnd, owner, error);
+    if (wnd) g_strips.push_back({wnd, owner, line});
     return wnd;
 }
 
@@ -440,6 +480,141 @@ static int HitTest(POINT pt) {
     for (size_t i = 0; i < g_items.size(); ++i)
         if (PtInRect(&g_items[i].rc, pt)) return (int)i;
     return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+static LRESULT CALLBACK LineProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        const HDC dc = BeginPaint(hwnd, &ps);
+        SetDCBrushColor(dc, g_lineColor);
+        FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(DC_BRUSH));
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_DESTROY) { // the bottom one goes with its taskbar: FollowLines() makes a new one
+        for (Line& line : g_lines)
+            if (line.wnd == hwnd) line.wnd = nullptr;
+        DropStrip(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void HideLines() {
+    for (const Line& line : g_lines)
+        if (line.wnd) ShowWindow(line.wnd, SW_HIDE);
+}
+
+// Shows the lines, except one the mouse is on.
+static void ShowLines() {
+    POINT pt;
+    const bool known = GetCursorPos(&pt) != FALSE;
+    for (const Line& line : g_lines) {
+        if (!line.wnd) continue;
+        RECT reach = line.rc;
+        InflateRect(&reach, g_lineReach, g_lineReach);
+        const bool show = !IsRectEmpty(&line.rc) && !(known && PtInRect(&reach, pt));
+        if (show != (IsWindowVisible(line.wnd) != FALSE)) ShowWindow(line.wnd, show ? SW_SHOWNA : SW_HIDE);
+    }
+}
+
+// The line for the taskbar of a monitor. The other taskbars get theirs too: it
+// is better not to make one while the Start menu is open.
+static HWND BottomLine(HMONITOR mon) {
+    const HWND wnd = StripFor(TaskbarOn(mon), true);
+    const std::vector<HWND> bars = g_taskbars;
+    for (HWND bar : bars) StripFor(bar, true);
+    return wnd;
+}
+
+// Puts the lines at the edges of the monitor. Reads the settings again, so a
+// change shows when the lines move. Without lines (width=0) it stops the timer.
+static void PlaceLines(HMONITOR mon) {
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) { // just unplugged: the next look finds another one
+        g_linesMonitor = nullptr;
+        HideLines();
+        return;
+    }
+    const int setting = std::min((int)GetPrivateProfileIntW(L"lines", L"width", kDefaultLineWidth, g_iniPath.c_str()), 100);
+    if (setting <= 0) {
+        KillTimer(g_wnd, kTimerLines);
+        HideLines();
+        return;
+    }
+    const int percent = std::clamp((int)GetPrivateProfileIntW(L"lines", L"height", kDefaultLineHeight, g_iniPath.c_str()), 0, 100);
+    const int bottom = std::clamp((int)GetPrivateProfileIntW(L"lines", L"bottom", kDefaultBottomLength, g_iniPath.c_str()), 0, 100);
+    const int bottomSetting =
+        std::clamp((int)GetPrivateProfileIntW(L"lines", L"bottom_width", kDefaultBottomWidth, g_iniPath.c_str()), 1, 100);
+    wchar_t color[32];
+    GetPrivateProfileStringW(L"lines", L"color", kDefaultLineColor, color, ARRAYSIZE(color), g_iniPath.c_str());
+    const unsigned long rgb = wcstoul(color[0] == L'#' ? color + 1 : color, nullptr, 16);
+    g_lineColor = RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+
+    if (mon != g_linesMonitor)
+        Log(L"lines on monitor %ld,%ld-%ld,%ld", mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom);
+    g_linesMonitor = mon;
+    UINT dpiX = 96, dpiY = 96;
+    if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) dpiX = 96;
+    const int width = std::max(MulDiv(setting, (int)dpiX, 96), 1);
+    const int thick = std::max(MulDiv(bottomSetting, (int)dpiX, 96), 1);
+    g_lineReach = MulDiv(kLineReach, (int)dpiX, 96);
+    const RECT& m = mi.rcMonitor;
+    const int height = MulDiv(m.bottom - m.top, percent, 100), length = MulDiv(m.right - m.left, bottom, 100);
+    const int y = m.top + (m.bottom - m.top - height) / 2, x = m.left + (m.right - m.left - length) / 2;
+    const HWND line = BottomLine(mon);
+    if (g_lines[kLineBottom].wnd && g_lines[kLineBottom].wnd != line) ShowWindow(g_lines[kLineBottom].wnd, SW_HIDE); // the other taskbar's
+    g_lines[kLineBottom].wnd = line;
+    g_lines[kLineLeft].rc = {m.left, y, m.left + width, y + height};
+    g_lines[kLineRight].rc = {m.right - width, y, m.right, y + height};
+    g_lines[kLineBottom].rc = {x, m.bottom - thick, x + length, m.bottom};
+    for (const Line& l : g_lines) {
+        if (!l.wnd) continue;
+        SetWindowPos(l.wnd, HWND_TOPMOST, l.rc.left, l.rc.top, l.rc.right - l.rc.left, l.rc.bottom - l.rc.top,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER); // the taskbar stays where it is
+        InvalidateRect(l.wnd, nullptr, FALSE);
+    }
+    ShowLines();
+}
+
+// Many times a second, with or without notices: the lines go to the monitor the
+// user works on. A full screen window there (a film, a game) hides them. Each
+// time another window becomes active they are put in front again, because it, or
+// the taskbar, may be always-on-top too.
+static void FollowLines() {
+    static HWND lastActive = nullptr;
+    static bool hidden = false;
+    const HMONITOR mon = WorkMonitor(g_linesMonitor);
+    if (IsCovered(mon)) {
+        if (!hidden || mon != g_linesMonitor) HideLines();
+        hidden = true;
+        g_linesMonitor = mon;
+        return;
+    }
+    const HWND active = GetForegroundWindow();
+    if (hidden || mon != g_linesMonitor || active != lastActive || !g_lines[kLineBottom].wnd ||
+        g_lines[kLineBottom].wnd != StripFor(TaskbarOn(mon), true) || IsBehind(g_lines[kLineBottom].wnd, TaskbarOn(mon)))
+        PlaceLines(mon);
+    else ShowLines(); // the mouse may have come to one, or left it
+    hidden = false;
+    lastActive = active;
+}
+
+static void StartLines() {
+    for (int i : {kLineLeft, kLineRight}) {
+        // Clicks go through: layered and transparent.
+        HWND& line = g_lines[i].wnd;
+        line = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, kLineClass,
+                               L"Note pop line", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
+        if (line) SetLayeredWindowAttributes(line, 0, 255, LWA_ALPHA);
+    }
+    SetTimer(g_wnd, kTimerLines, kFollowMs, nullptr);
+    FollowLines();
 }
 
 // ---------------------------------------------------------------------------
@@ -568,7 +743,7 @@ static void Tick() {
         }
     }
     if (changed) Layout();
-    else if (!g_covered && IsBehindTaskbar())
+    else if (!g_covered && g_onTaskbar && IsBehind(g_strip, TaskbarOn(g_monitor)))
         SetWindowPos(g_strip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -926,7 +1101,7 @@ static LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY: // by us at the end, or by Windows together with the taskbar: Tick() makes a new one
         if (hwnd == g_strip) g_strip = nullptr;
-        g_strips.erase(std::remove_if(g_strips.begin(), g_strips.end(), [&](const Strip& s) { return s.wnd == hwnd; }), g_strips.end());
+        DropStrip(hwnd);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -984,11 +1159,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerTick) Tick();
         if (wp == kTimerFollow && WantedMonitor() != g_monitor) Layout();
+        if (wp == kTimerLines) FollowLines();
         if (wp == kTimerUpdate) CheckUpdatesIfDue();
         return 0;
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
         Layout(); // the monitor or its work area may have changed
+        if (g_linesMonitor && !IsCovered(g_linesMonitor)) PlaceLines(g_linesMonitor);
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
@@ -1050,6 +1227,8 @@ static int Run(HINSTANCE inst, const Options& opt) {
             g_strips.pop_back();
             DestroyWindow(wnd);
         }
+        for (const Line& line : g_lines)
+            if (line.wnd) DestroyWindow(line.wnd); // its WM_DESTROY forgets it
         if (g_wnd && IsWindow(g_wnd)) DestroyWindow(g_wnd);
         g_wnd = nullptr;
         for (Item& item : g_items) FreeItem(&item);
@@ -1074,6 +1253,9 @@ static int Run(HINSTANCE inst, const Options& opt) {
     wc.lpfnWndProc = StripProc;
     wc.lpszClassName = kStripClass;
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = LineProc;
+    wc.lpszClassName = kLineClass;
+    RegisterClassExW(&wc);
 
     g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, NOTEPOP_WINDOW_CLASS, L"Note pop", WS_POPUP, 0, 0, 0, 0, nullptr,
                             nullptr, inst, nullptr);
@@ -1082,6 +1264,7 @@ static int Run(HINSTANCE inst, const Options& opt) {
         return 2;
     }
 
+    StartLines();
     ApplyHotkey(ReadHotkeySetting());
     Log(L"started window=%p", g_wnd);
     if (g_hotVk && !g_hotRegistered) {

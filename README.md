@@ -17,7 +17,7 @@ plain Win32. It is used on one machine (Windows 11, two monitors).
 |---|---|---|---|---|
 | Tray | The notification area ("system tray") | `traycore.exe`, `traypop.exe` | [traypop](traypop) | Works, see [Tray](#tray-traypop) |
 | Tasks | The list of open windows on the taskbar | `taskpop.exe` | [taskpop](taskpop) | First version, see [Tasks](#tasks-taskpop) |
-| Notices | The blinking taskbar button, the changed tray icon | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
+| Notices | The blinking taskbar button, the changed tray icon; also marks the monitor of the active window | `notepop.exe` | [notepop](notepop) | First version, see [Notices](#notices-notepop) |
 | Volume | The volume and microphone icons, the window Windows shows on the volume keys | `volpop.exe` | [volpop](volpop) | First version, see [Volume](#volume-volpop) |
 | File dialogs | Nothing: makes Open / Save As look the same every time | a Windhawk mod | [filedlg](filedlg) | Works, in daily use through Windhawk, see [File dialogs](#file-dialogs-file-dialog-fixed-view) |
 
@@ -374,9 +374,9 @@ Copy-Item .\out\taskpop.exe, .\out\notepop.exe, .\out\volpop.exe, .\notepop\note
 & "$dir\volpop.exe"
 ```
 
-Nothing appears except volpop's microphone icon in the tray: the window list
-waits for its hotkey (Win+Shift+Q), and notepop is hidden while there are no
-notices.
+Little appears besides volpop's microphone icon in the tray: the window list
+waits for its hotkey (Win+Shift+Q), and notepop shows no notices yet, only the
+[lines](#lines-the-active-monitor) on the active monitor.
 
 ### Start at logon
 
@@ -1207,8 +1207,8 @@ when to show it, when to take it away, and what happens when it is chosen.
   deals with it, so a missed notice can still be found there.
 - A click on a notice, or the hotkey (Win+Shift+G, the newest notice), tells
   the sender, which then does what the notice is about.
-- notepop never takes the keyboard, and is hidden while there is nothing to
-  show.
+- notepop never takes the keyboard. The strip is hidden while there is nothing
+  to show.
 - The strip lies on the taskbar, and goes to the monitor of the window you work
   in, chosen as the lists choose theirs: the active window's. When the desktop
   or the taskbar is active it goes by the mouse pointer; when the active window
@@ -1228,6 +1228,8 @@ when to show it, when to take it away, and what happens when it is chosen.
   line and sit at the outer end of the strip, so they do not move when
   notices come and go. The hotkey passes them by, and both mouse buttons are
   passed to the sender.
+
+notepop also shows [which monitor is active](#lines-the-active-monitor).
 
 Who sends notices today: `taskpop` for a flashing window (a card), `traypop`
 for a tray icon that changed its picture (icon only). `traypop` also keeps
@@ -1254,6 +1256,12 @@ corner=taskbar-left
 monitor=window
 [notices]
 ttl=30
+[lines]
+width=3
+height=50
+bottom=100
+bottom_width=2
+color=#00D26A
 [update]
 check=yes
 ```
@@ -1264,6 +1272,35 @@ check=yes
 `ttl` is how many seconds a notice stays, 0 for no limit; it is read again for
 each notice. Live items have no limit. `check` is the daily look for
 [new versions](#updates), `yes` or `no`; while it is not there, notepop asks.
+`[lines]` is explained in the next section.
+
+## Lines: the active monitor
+
+With two monitors it is hard to see in Windows 11 which window is active. notepop
+draws green lines on the monitor the active window is on: at its left and right
+edge, and a thinner one along the bottom of its taskbar. They are always there, with or without notices, and move when a window on
+the other monitor becomes active or the active one is moved there.
+
+- The monitor is found as for the strip (above), whatever `monitor` says: a panel
+  leaves the lines where they are, and on the desktop they go by the mouse pointer.
+- Clicks go through the lines, so a scroll bar at the edge still works. A line the
+  mouse comes to is hidden until the mouse leaves it.
+- The line on the taskbar is owned by the taskbar, like the strip, and so stays in
+  front of it. With a hidden taskbar it is at the bottom edge of the screen.
+- While a full screen window covers that monitor's taskbar the lines are hidden.
+- `width` of the side lines is in pixels at 100% scaling, 0 for no lines at all.
+  `height` is their length in percent of the monitor's height, `bottom` that of the
+  line on the taskbar in percent of the monitor's width, `bottom_width` how thick
+  it is. 0 percent is no such line; each is in the middle of its edge.
+  `color` is red, green, blue.
+  A change shows when another window becomes active; to get the lines back after
+  `width=0`, start notepop again.
+
+Checked with a script on two monitors at 100%, with pictures of the screen: a
+window made active on the one and moved to the other, maximized, full screen, and
+back; the mouse on each line; the Start menu open; a point under a line belongs to
+the window there. Not checked: mixed DPI, more than two monitors, unplugging one, a
+hidden taskbar, a restart of Explorer.
 
 ## Sending a notice from another program
 
